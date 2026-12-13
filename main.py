@@ -56,9 +56,14 @@ def init_db():
             chat_id INTEGER PRIMARY KEY,
             state TEXT NOT NULL DEFAULT '',
             draft_title TEXT NOT NULL DEFAULT '',
-            draft_date TEXT NOT NULL DEFAULT ''
+            draft_date TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL DEFAULT ''
         );
         """)
+        # Миграция старой базы: добавляем срок жизни незавершённого диалога.
+        columns = [row[1] for row in db.execute("PRAGMA table_info(user_state)").fetchall()]
+        if "expires_at" not in columns:
+            db.execute("ALTER TABLE user_state ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
         db.commit()
 
 
@@ -88,16 +93,27 @@ def send(chat_id, text, keyboard=True, markup=None):
     telegram("sendMessage", data)
 
 
+PENDING_TTL_MINUTES = 10
+
+
 def set_state(chat_id, state, title="", day=""):
-    query("""INSERT INTO user_state(chat_id,state,draft_title,draft_date)
-              VALUES(?,?,?,?)
+    expires = (now() + timedelta(minutes=PENDING_TTL_MINUTES)).isoformat() if state else ""
+    query("""INSERT INTO user_state(chat_id,state,draft_title,draft_date,expires_at)
+              VALUES(?,?,?,?,?)
               ON CONFLICT(chat_id) DO UPDATE SET
-              state=excluded.state,draft_title=excluded.draft_title,draft_date=excluded.draft_date""",
-          (chat_id, state, title, day))
+              state=excluded.state,draft_title=excluded.draft_title,
+              draft_date=excluded.draft_date,expires_at=excluded.expires_at""",
+          (chat_id, state, title, day, expires))
 
 
 def get_state(chat_id):
-    return query("SELECT * FROM user_state WHERE chat_id=?", (chat_id,), one=True)
+    row = query("SELECT * FROM user_state WHERE chat_id=?", (chat_id,), one=True)
+    if row and row["state"]:
+        expires = row["expires_at"] if "expires_at" in row.keys() else ""
+        if not expires or now() >= datetime.fromisoformat(expires):
+            clear_state(chat_id)
+            return None
+    return row
 
 
 def clear_state(chat_id):
@@ -105,7 +121,8 @@ def clear_state(chat_id):
 
 
 def parse_day(text):
-    t = text.lower()
+    """Понимает даты, все дни недели и формулировки «на следующей неделе»."""
+    t = text.lower().replace("ё", "е")
     today = now().date()
     if "послезавтра" in t:
         return today + timedelta(days=2)
@@ -113,11 +130,15 @@ def parse_day(text):
         return today + timedelta(days=1)
     if "сегодня" in t:
         return today
+
     m = re.search(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?\b", t)
     if m:
         dd, mm, yy = int(m.group(1)), int(m.group(2)), int(m.group(3) or today.year)
         try:
-            return date(yy, mm, dd)
+            candidate = date(yy, mm, dd)
+            if not m.group(3) and candidate < today:
+                candidate = date(yy + 1, mm, dd)
+            return candidate
         except ValueError:
             return None
     m = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", t)
@@ -126,14 +147,18 @@ def parse_day(text):
             return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
             return None
-    weekdays = {
-        "понедельник": 0, "вторник": 1, "сред": 2, "четверг": 3,
-        "пятниц": 4, "суббот": 5, "воскрес": 6
-    }
-    for key, target in weekdays.items():
-        if key in t:
+
+    weekdays = [
+        (r"понедельник", 0), (r"вторник", 1), (r"сред(?:а|у|е|ы)?", 2),
+        (r"четверг", 3), (r"пятниц(?:а|у|е|ы)?", 4),
+        (r"суббот(?:а|у|е|ы)?", 5), (r"воскресенье", 6),
+    ]
+    for pattern, target in weekdays:
+        if re.search(r"\b" + pattern + r"\b", t):
             delta = (target - today.weekday()) % 7
-            return today + timedelta(days=delta or 7)
+            if "следующ" in t or "следующую" in t or "следующий" in t or "на следующей неделе" in t:
+                delta = (delta or 7) + (0 if "следующ" in t and "недел" not in t else 7)
+            return today + timedelta(days=delta)
     return None
 
 
@@ -195,7 +220,7 @@ def help_message():
 Просто напиши задачу обычными словами:
 • Завтра в 15.00 встреча с врачом
 • Купить подарок 20.12 в 18.30
-• В понедельник в 09:00 подготовить проект
+• В понедельник в 09.00 подготовить проект
 
 Можно и без команды. Если даты или времени не хватит, я уточню.
 
@@ -287,6 +312,19 @@ def handle_text(chat_id, text):
     low = raw.lower()
 
     state = get_state(chat_id)
+    # Явная новая команда отменяет старый незавершённый вопрос.
+    new_command = (
+        raw in ("📅 Сегодня", "сегодня", "🌅 Завтра", "завтра", "🗓 Неделя", "неделя",
+                "📆 Месяц", "месяц", "📋 Все задачи", "все задачи", "мои задачи",
+                "➕ Добавить задачу", "добавить задачу", "добавь задачу",
+                "🗑 Удалить задачу", "удалить задачу", "❓ Помощь", "помощь")
+        or low.startswith(("/", "удали ", "удалить ", "убери ", "убрать ", "добавь ", "добавить ", "создай ", "запланируй "))
+        or bool(re.search(r"\b(какое число|какого числа|какая дата|число будет)\b", low))
+        or bool(parse_day(raw) and parse_time(raw) and clean_title(raw))
+    )
+    if state and state["state"] and new_command:
+        clear_state(chat_id)
+        state = None
     if state and state["state"]:
         if state["state"] == "need_title":
             start_add(chat_id, raw)
@@ -378,6 +416,13 @@ def handle_text(chat_id, text):
         else:
             query("UPDATE tasks SET title=? WHERE chat_id=? AND id=?", (m.group(2), chat_id, int(m.group(1))))
             send(chat_id, "Название задачи обновлено.")
+    elif re.search(r"\b(какое число|какого числа|какая дата|число будет)\b", low):
+        day = parse_day(raw)
+        if day:
+            names = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"]
+            send(chat_id, f"📅 {names[day.weekday()].capitalize()}, {day.strftime('%d.%m.%Y')}.")
+        else:
+            send(chat_id, "Уточни день недели, например: «Какое число будет в четверг?»")
     else:
         # Добавление естественной фразой: дата + время + название в любом порядке.
         day = parse_day(raw)
