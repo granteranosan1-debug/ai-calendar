@@ -121,46 +121,68 @@ def clear_state(chat_id):
 
 
 def parse_day(text):
-    """Понимает даты, относительные дни и все формы русских дней недели."""
+    """Понимает даты, относительные дни и русские дни недели."""
     t = text.lower().replace("ё", "е")
     today = now().date()
-    if re.search(r"\bпослезавтра\b", t): return today + timedelta(days=2)
-    if re.search(r"\bзавтра\b", t): return today + timedelta(days=1)
-    if re.search(r"\bсегодня\b", t): return today
+
+    if re.search(r"\bпослезавтра\b", t):
+        return today + timedelta(days=2)
+    if re.search(r"\bзавтра\b", t):
+        return today + timedelta(days=1)
+    if re.search(r"\bсегодня\b", t):
+        return today
 
     m = re.search(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?\b", t)
     if m:
         dd, mm = int(m.group(1)), int(m.group(2))
         try:
-            if m.group(3): return date(int(m.group(3)), mm, dd)
+            if m.group(3):
+                return date(int(m.group(3)), mm, dd)
             candidate = date(today.year, mm, dd)
             return date(today.year + 1, mm, dd) if candidate < today else candidate
         except ValueError:
             return None
+
     m = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", t)
     if m:
-        try: return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError: return None
+        try:
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
 
     weekdays = [
-        (r"понедельник(?:а|у|е)?", 0), (r"вторник(?:а|у|е)?", 1),
-        (r"сред(?:а|у|ы|е)", 2), (r"четверг(?:а|у|е)?", 3),
-        (r"пятниц(?:а|у|ы|е)", 4), (r"суббот(?:а|у|ы|е)", 5),
+        (r"понедельник(?:а|у|е)?", 0),
+        (r"вторник(?:а|у|е)?", 1),
+        (r"сред(?:а|у|ы|е)", 2),
+        (r"четверг(?:а|у|е)?", 3),
+        (r"пятниц(?:а|у|ы|е)", 4),
+        (r"суббот(?:а|у|ы|е)", 5),
         (r"воскресень(?:е|я|ю)", 6),
     ]
+
+    # Понедельник текущей календарной недели.
+    this_monday = today - timedelta(days=today.weekday())
+
     for pattern, target in weekdays:
         if re.search(r"\b" + pattern + r"\b", t):
+            this_week_date = this_monday + timedelta(days=target)
+
+            # «Следующий вторник» / «во вторник следующей недели» —
+            # день во второй календарной неделе относительно текущей.
+            if re.search(r"\bследующ\w*\b", t):
+                next_monday = this_monday + timedelta(days=7)
+                return next_monday + timedelta(days=target)
+
+            # «На этот вторник», «в эту среду», «на этой неделе в пятницу».
+            # Если день этой недели уже прошёл, выбираем ближайший будущий
+            # такой день, чтобы бот не создавал задачу задним числом.
+            if re.search(r"\bэтот\w*\b|\bэту\b|\bэтой\s+недел", t):
+                return this_week_date if this_week_date >= today else this_week_date + timedelta(days=7)
+
+            # Просто «во вторник» — ближайший такой день, включая сегодня.
             delta = (target - today.weekday()) % 7
-            if "следующ" in t:
-                if "недел" in t:
-                    days_to_monday = (7 - today.weekday()) % 7 or 7
-                    next_monday = today + timedelta(days=days_to_monday)
-                    delta = (next_monday - today).days + target
-                else:
-                    delta = delta or 7
-            else:
-                delta = delta or 7
             return today + timedelta(days=delta)
+
     return None
 
 
