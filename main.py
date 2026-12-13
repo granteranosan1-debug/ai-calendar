@@ -1,414 +1,555 @@
 #!/usr/bin/env python3
-# AI Calendar — расширенный Telegram-органайзер без ИИ и сторонних библиотек.
-# Python 3.10+. Требуется переменная окружения AI_CALENDAR_BOT_TOKEN.
-# Запуск: python main.py
+# AI Calendar — Telegram-бот календаря без внешней ИИ-модели.
+# Python 3.10+, только стандартная библиотека.
+#
+# Переменная окружения: AI_CALENDAR_BOT_TOKEN (или BOT_TOKEN).
+# Важно: запускайте только один экземпляр бота с одним токеном.
 
-import os, re, json, time, csv, io, sqlite3, urllib.request, urllib.parse
-from datetime import datetime, date, timedelta
+import os
+import re
+import csv
+import io
+import json
+import time
+import sqlite3
+import threading
+import urllib.parse
+import urllib.request
+from datetime import datetime, date, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
-TOKEN = os.getenv("AI_CALENDAR_BOT_TOKEN") or os.getenv("BOT_TOKEN")
-if not TOKEN:
-    raise RuntimeError("Добавь секрет AI_CALENDAR_BOT_TOKEN в GitHub Actions.")
 TZ = ZoneInfo("Europe/Moscow")
-DB_FILE = os.getenv("AI_CALENDAR_DB", "ai_calendar.db")
+TOKEN = os.getenv("AI_CALENDAR_BOT_TOKEN") or os.getenv("BOT_TOKEN")
 API = f"https://api.telegram.org/bot{TOKEN}/"
+DB_FILE = os.getenv("AI_CALENDAR_DB", "ai_calendar.db")
+POLL_TIMEOUT = 25
+
+if not TOKEN:
+    raise SystemExit("Не найден токен. Добавьте AI_CALENDAR_BOT_TOKEN в Secrets/переменные окружения.")
+
+db_lock = threading.RLock()
 db = sqlite3.connect(DB_FILE, check_same_thread=False)
 db.row_factory = sqlite3.Row
 
+
+def now():
+    return datetime.now(TZ)
+
+
 def init_db():
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS tasks(
-      id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL,
-      calendar TEXT DEFAULT 'Основной', title TEXT NOT NULL, due TEXT NOT NULL,
-      category TEXT DEFAULT 'Личное', priority TEXT DEFAULT 'Средний',
-      note TEXT DEFAULT '', repeat_rule TEXT DEFAULT '', done INTEGER DEFAULT 0,
-      reminder_minutes INTEGER DEFAULT 15, reminded INTEGER DEFAULT 0,
-      created TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS notes(
-      id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL,
-      title TEXT NOT NULL, body TEXT DEFAULT '', created TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS lists(
-      id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL,
-      name TEXT NOT NULL, item TEXT NOT NULL, done INTEGER DEFAULT 0,
-      created TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS goals(
-      id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL,
-      title TEXT NOT NULL, target INTEGER DEFAULT 1, progress INTEGER DEFAULT 0,
-      deadline TEXT DEFAULT '', created TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS settings(
-      chat INTEGER PRIMARY KEY, calendar TEXT DEFAULT 'Основной',
-      morning TEXT DEFAULT '08:00', evening TEXT DEFAULT '21:00',
-      last_morning TEXT DEFAULT '', last_evening TEXT DEFAULT ''
-    );
-    CREATE TABLE IF NOT EXISTS timers(
-      chat INTEGER PRIMARY KEY, title TEXT NOT NULL, due TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS summary_log(
-      chat INTEGER NOT NULL, day TEXT NOT NULL, kind TEXT NOT NULL,
-      PRIMARY KEY(chat,day,kind)
-    );
-    """)
-    db.commit()
+    with db_lock:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            due TEXT NOT NULL,
+            done INTEGER NOT NULL DEFAULT 0,
+            priority TEXT NOT NULL DEFAULT 'Средний',
+            category TEXT NOT NULL DEFAULT 'Личное',
+            note TEXT NOT NULL DEFAULT '',
+            repeat TEXT NOT NULL DEFAULT '',
+            reminded INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS notes(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS shopping(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            item TEXT NOT NULL,
+            bought INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS goals(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            target INTEGER NOT NULL DEFAULT 1,
+            progress INTEGER NOT NULL DEFAULT 0,
+            created TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS settings(
+            chat_id INTEGER PRIMARY KEY,
+            reminder_minutes INTEGER NOT NULL DEFAULT 15,
+            morning_time TEXT NOT NULL DEFAULT '08:00',
+            evening_time TEXT NOT NULL DEFAULT '20:00',
+            last_morning TEXT NOT NULL DEFAULT '',
+            last_evening TEXT NOT NULL DEFAULT ''
+        );
+        """)
+        db.commit()
 
-def now(): return datetime.now(TZ)
-def iso(dt): return dt.astimezone(TZ).isoformat()
-def api(method, data=None, multipart=None):
-    url = API + method
-    if multipart is not None:
-        boundary = "----AICalendarBoundary"
-        chunks = []
-        for key, value in multipart.items():
-            chunks += [f"--{boundary}\r\n".encode(),
-                       f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode(),
-                       value if isinstance(value, bytes) else str(value).encode(), b"\r\n"]
-        chunks.append(f"--{boundary}--\r\n".encode())
-        req = urllib.request.Request(url, data=b"".join(chunks),
-             headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+def sql(query, params=(), one=False, all_rows=False):
+    with db_lock:
+        cur = db.execute(query, params)
+        rows = cur.fetchall() if all_rows else (cur.fetchone() if one else None)
+        db.commit()
+        return rows
+
+
+def api(method, data=None, timeout=35):
+    payload = urllib.parse.urlencode(data or {}).encode()
+    req = urllib.request.Request(API + method, data=payload)
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(result.get("description", "Telegram API error"))
+    return result["result"]
+
+
+def send(chat_id, text, reply_markup=None):
+    data = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+    try:
+        api("sendMessage", data)
+    except Exception as exc:
+        print("send error:", exc)
+
+
+def send_document(chat_id, filename, content, caption=""):
+    boundary = "----AICalendarBoundary"
+    body = []
+    def field(name, value):
+        body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode())
+    field("chat_id", str(chat_id))
+    if caption:
+        field("caption", caption)
+    body.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode())
+    body.append(content if isinstance(content, bytes) else content.encode("utf-8"))
+    body.append(f"\r\n--{boundary}--\r\n".encode())
+    req = urllib.request.Request(API + "sendDocument", data=b"".join(body),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as response:
+        result = json.loads(response.read().decode())
+    if not result.get("ok"):
+        raise RuntimeError(result.get("description", "Не удалось отправить файл"))
+
+
+def get_settings(chat_id):
+    row = sql("SELECT * FROM settings WHERE chat_id=?", (chat_id,), one=True)
+    if not row:
+        sql("INSERT OR IGNORE INTO settings(chat_id) VALUES(?)", (chat_id,))
+        row = sql("SELECT * FROM settings WHERE chat_id=?", (chat_id,), one=True)
+    return row
+
+
+def parse_datetime(text):
+    """Поддерживает: сегодня/завтра/послезавтра, DD.MM[.YYYY], YYYY-MM-DD и время HH:MM."""
+    raw = text.strip().lower()
+    current = now()
+    day = current.date()
+    if "послезавтра" in raw:
+        day += timedelta(days=2)
+    elif "завтра" in raw:
+        day += timedelta(days=1)
     else:
-        body = urllib.parse.urlencode(data or {}).encode()
-        req = urllib.request.Request(url, data=body)
-    with urllib.request.urlopen(req, timeout=50) as r:
-        return json.loads(r.read().decode())
-
-def send(chat, text, markup=None):
-    data = {"chat_id": chat, "text": str(text)[:4000]}
-    if markup: data["reply_markup"] = json.dumps(markup, ensure_ascii=False)
-    api("sendMessage", data)
-
-def send_file(chat, filename, content, caption):
-    api("sendDocument", multipart={"chat_id": str(chat), "caption": caption,
-         "document": (f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
-                      f'Content-Type: application/octet-stream\r\n\r\n').encode() + content})
-
-def settings(chat):
-    db.execute("INSERT OR IGNORE INTO settings(chat) VALUES(?)", (chat,))
-    db.commit()
-    return db.execute("SELECT * FROM settings WHERE chat=?", (chat,)).fetchone()
-
-MONTHS = {"января":1,"февраля":2,"марта":3,"апреля":4,"мая":5,"июня":6,
-          "июля":7,"августа":8,"сентября":9,"октября":10,"ноября":11,"декабря":12}
-WDS = {"понедельник":0,"вторник":1,"среду":2,"среда":2,"четверг":3,
-       "пятницу":4,"пятница":4,"субботу":5,"суббота":5,"воскресенье":6}
-
-def parse_dt(s):
-    s=s.lower().replace("ё","е"); n=now(); d=None
-    if "послезавтра" in s: d=n.date()+timedelta(days=2)
-    elif "завтра" in s: d=n.date()+timedelta(days=1)
-    elif "сегодня" in s: d=n.date()
-    if d is None:
-        for word, wd in WDS.items():
-            if re.search(r"\b"+word+r"\b",s):
-                delta=(wd-n.weekday())%7
-                if delta==0: delta=7
-                if "следующ" in s and delta<7: delta+=7
-                d=n.date()+timedelta(days=delta); break
-    if d is None:
-        m=re.search(r"\b(\d{1,2})\s+("+ "|".join(MONTHS)+r")\b",s)
+        m = re.search(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?\b", raw)
+        iso = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", raw)
         if m:
-            try:
-                d=date(n.year,MONTHS[m.group(2)],int(m.group(1)))
-                if d<n.date(): d=date(n.year+1,d.month,d.day)
-            except ValueError: return None
-    if d is None:
-        m=re.search(r"\b(\d{1,2})[./-](\d{1,2})(?:[./-](\d{4}))?\b",s)
-        if m:
-            try:
-                d=date(int(m.group(3) or n.year),int(m.group(2)),int(m.group(1)))
-                if not m.group(3) and d<n.date(): d=date(n.year+1,d.month,d.day)
-            except ValueError: return None
-    if d is None: return None
-    tm=re.search(r"\b(?:в\s*)?([01]?\d|2[0-3]):([0-5]\d)\b",s)
-    h,mi=(int(tm.group(1)),int(tm.group(2))) if tm else (12,0)
-    return datetime(d.year,d.month,d.day,h,mi,tzinfo=TZ)
+            dd, mm, yy = int(m.group(1)), int(m.group(2)), int(m.group(3) or current.year)
+            day = date(yy, mm, dd)
+        elif iso:
+            day = date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+    tm = re.search(r"\b(?:в\s*)?([01]?\d|2[0-3]):([0-5]\d)\b", raw)
+    hour, minute = (int(tm.group(1)), int(tm.group(2))) if tm else (9, 0)
+    return datetime.combine(day, dtime(hour, minute), TZ)
 
-def clean_title(s):
-    s=re.sub(r"(?i)^(добавь|добавить|создай|запланируй|запиши|напомни(?: мне)?|поставь)\s*","",s.strip())
-    s=re.sub(r"(?i)\b(сегодня|завтра|послезавтра|в\s+\w+|\d{1,2}\s+(?:"+"|".join(MONTHS)+r")|\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?)\b","",s)
-    s=re.sub(r"\b(?:в\s*)?(?:[01]?\d|2[0-3]):[0-5]\d\b","",s)
-    return re.sub(r"\s+"," ",s).strip(" ,.!—-") or "Задача"
 
-def active_calendar(chat):
-    return settings(chat)["calendar"]
+def human_dt(value):
+    dt = datetime.fromisoformat(value)
+    return dt.strftime("%d.%m.%Y в %H:%M")
 
-def task_rows(chat, start=None, end=None, include_done=False):
-    cal=active_calendar(chat)
-    q="SELECT * FROM tasks WHERE chat=? AND calendar=?"
-    args=[chat,cal]
-    if start: q+=" AND due>=?"; args.append(iso(start))
-    if end: q+=" AND due<?"; args.append(iso(end))
-    if not include_done: q+=" AND done=0"
-    return db.execute(q+" ORDER BY due",args).fetchall()
 
-def task_line(r):
-    dt=datetime.fromisoformat(r["due"]).astimezone(TZ)
-    mark="✓" if r["done"] else "○"
-    rep=f" 🔁{r['repeat_rule']}" if r["repeat_rule"] else ""
-    return f"{mark} #{r['id']} · {dt:%d.%m %H:%M} · {r['title']} [{r['priority']}; {r['category']}]{rep}"
+def task_line(row):
+    status = "✅" if row["done"] else "▫️"
+    return f'{status} #{row["id"]} — {row["title"]}\n   {human_dt(row["due"])} | {row["priority"]} | {row["category"]}'
 
-def add_task(chat,title,due,category="Личное",priority="Средний",note="",repeat="",reminder=15):
-    cal=active_calendar(chat)
-    cur=db.execute("""INSERT INTO tasks(chat,calendar,title,due,category,priority,note,repeat_rule,reminder_minutes,created)
-      VALUES(?,?,?,?,?,?,?,?,?,?)""",(chat,cal,title,iso(due),category,priority,note,repeat,reminder,iso(now())))
-    db.commit(); return cur.lastrowid
 
-def period(chat,start,end,label,done=False):
-    rows=task_rows(chat,start,end,include_done=done)
-    if not rows: send(chat,label+"\nЗадач нет."); return
-    send(chat,label+"\n\n"+"\n".join(task_line(r) for r in rows[:60]))
+def list_tasks(chat_id, start=None, end=None, include_done=False):
+    query = "SELECT * FROM tasks WHERE chat_id=?"
+    params = [chat_id]
+    if start:
+        query += " AND due>=?"
+        params.append(start.isoformat())
+    if end:
+        query += " AND due<?"
+        params.append(end.isoformat())
+    if not include_done:
+        query += " AND done=0"
+    query += " ORDER BY due LIMIT 150"
+    return sql(query, tuple(params), all_rows=True)
 
-def help_msg():
-    return """📅 AI Calendar — личный органайзер (МСК)
 
-БЫСТРЫЕ КОМАНДЫ
-/today — сегодня
-/tomorrow — завтра
-/week — 7 дней
-/month — календарный месяц
-/list — ближайшие 30 дней
-/done 12 — отметить задачу выполненной
-/delete 12 — удалить задачу
-/move 12 завтра в 16:00 — перенести
-/edit 12 Новый текст — переименовать
-/search текст — найти задачи
-/add текст завтра в 14:00 — добавить
-/priority 12 высокий — приоритет
-/category 12 Учёба — категория
-/repeat 12 weekly — повторять weekly/daily/monthly
-/note 12 текст — заметка к задаче
+def show_tasks(chat_id, rows, heading):
+    if not rows:
+        send(chat_id, heading + "\n\nПока задач нет.")
+    else:
+        send(chat_id, heading + "\n\n" + "\n\n".join(task_line(r) for r in rows))
+
+
+def add_task(chat_id, title, due):
+    sql("INSERT INTO tasks(chat_id,title,due,created) VALUES(?,?,?,?)",
+        (chat_id, title.strip(), due.isoformat(), now().isoformat()))
+    row = sql("SELECT last_insert_rowid() AS id", one=True)
+    return row["id"]
+
+
+def help_text():
+    return """📅 AI Calendar — команды
+
+РАСПИСАНИЕ
+/today — задачи на сегодня
+/tomorrow — задачи на завтра
+/week — расписание на 7 дней
+/month — расписание на месяц
+/list — все незавершённые задачи
+/search текст — поиск задач
+
+ЗАДАЧИ
+/add Название | завтра 18:30 — добавить задачу
+/delete ID — удалить задачу
+/done ID — отметить выполненной
+/undo ID — вернуть в активные
+/edit ID | Новый текст — изменить название
+/move ID | 15.12 14:00 — перенести дату и время
+/priority ID | Высокий — приоритет
+/category ID | Учёба — категория
+/note ID | Текст — заметка к задаче
+/repeat ID | daily/weekly/monthly/off — повтор
 
 ДОПОЛНИТЕЛЬНО
 /shopping — список покупок
-/buy молоко — добавить покупку
-/bought 3 — отметить покупку
+/buy Название — добавить покупку
+/bought ID — отметить покупку
 /notes — заметки
-/newnote Заголовок | текст — создать заметку
+/newnote Заголовок | текст — новая заметка
 /goals — цели
-/goal Название | цель — новая цель
-/progress 2 1 — прибавить прогресс
+/goal Название | число — создать цель
+/progress ID | число — установить прогресс
 /stats — статистика
-/timer 25 — таймер на минуты
-/stopwatch — секундомер (запускает отсчёт)
-/export — выгрузить задачи CSV
-/backup — резервная копия JSON
-/calendar Название — переключить календарь
-/calendars — показать календари
-/summary 08:00 21:00 — время сводок
-/help — помощь
+/timer минуты | название — таймер
+/stopwatch — запустить секундомер
+/stoptimer — остановить таймер/секундомер
+/summary — сводка на сегодня
+/remind минуты — напоминать за N минут
+/export — выгрузить задачи в CSV
+/backup — резервная копия данных
+/help — эта справка
 
-Добавление обычной фразой:
-«Добавь тренировку завтра в 18:30»
-«Запиши оплату 15 декабря в 12:00»
-Можно добавить повтор: /repeat ID daily, weekly или monthly.
-Без ИИ бот понимает ограниченный набор команд и формулировок."""
+Даты: сегодня, завтра, послезавтра, 15.12, 15.12.2026.
+Время: 09:30. Часовой пояс: Москва (UTC+3).
 
-def command(chat,text):
-    s=text.strip(); low=s.lower().replace("ё","е"); st=settings(chat)
-    if low in ("/start","/help","помощь","что ты умеешь"):
-        send(chat,"Привет! Я AI Calendar. Управляй расписанием прямо здесь.\n\n"+help_msg()); return
-    if low in ("/today","сегодня","расписание на сегодня"):
-        n=now(); a=n.replace(hour=0,minute=0,second=0,microsecond=0); period(chat,a,a+timedelta(days=1),"Сегодня"); return
-    if low in ("/tomorrow","завтра","расписание на завтра"):
-        a=(now()+timedelta(days=1)).replace(hour=0,minute=0,second=0,microsecond=0); period(chat,a,a+timedelta(days=1),"Завтра"); return
-    if low in ("/week","неделя","расписание на неделю"):
-        a=now().replace(hour=0,minute=0,second=0,microsecond=0); period(chat,a,a+timedelta(days=7),"Ближайшие 7 дней"); return
-    if low in ("/month","месяц"):
-        n=now(); a=datetime(n.year,n.month,1,tzinfo=TZ); b=datetime(n.year+1,1,1,tzinfo=TZ) if n.month==12 else datetime(n.year,n.month+1,1,tzinfo=TZ)
-        period(chat,a,b,"Этот месяц"); return
-    if low=="/list":
-        a=now().replace(hour=0,minute=0,second=0,microsecond=0); period(chat,a,a+timedelta(days=30),"Ближайшие 30 дней"); return
+Пример: /add Подготовить проект | завтра 17:00"""
 
-    m=re.match(r"/add\s+(.+)",s,re.I)
-    if m:
-        body=m.group(1); due=parse_dt(body)
-        if not due: send(chat,"Укажи дату: /add Тренировка завтра в 18:00"); return
-        title=clean_title(body); rid=add_task(chat,title,due)
-        send(chat,f"Добавлено #{rid}: {title}\n{due:%d.%m.%Y %H:%M} МСК"); return
-    if any(w in low for w in ("добавь ","добавить ","создай ","запланируй ","запиши ")):
-        due=parse_dt(s)
-        if due:
-            title=clean_title(s); rid=add_task(chat,title,due)
-            send(chat,f"Добавлено #{rid}: {title}\n{due:%d.%m.%Y %H:%M} МСК"); return
 
-    m=re.match(r"/(delete|done|move|edit|priority|category|repeat|note)\s+(\d+)(?:\s+(.+))?$",s,re.I)
-    if m:
-        action,tid,rest=m.group(1).lower(),int(m.group(2)),(m.group(3) or "").strip()
-        row=db.execute("SELECT * FROM tasks WHERE id=? AND chat=? AND calendar=?",(tid,chat,active_calendar(chat))).fetchone()
-        if not row: send(chat,"Задача не найдена в активном календаре."); return
-        if action=="delete":
-            db.execute("DELETE FROM tasks WHERE id=?",(tid,)); db.commit(); send(chat,"Задача удалена."); return
-        if action=="done":
-            db.execute("UPDATE tasks SET done=1 WHERE id=?",(tid,)); db.commit()
-            if row["repeat_rule"]:
-                old=datetime.fromisoformat(row["due"])
-                rule=row["repeat_rule"]
-                nxt=old+ (timedelta(days=1) if rule=="daily" else timedelta(days=7) if rule=="weekly" else timedelta(days=30))
-                add_task(chat,row["title"],nxt,row["category"],row["priority"],row["note"],rule,row["reminder_minutes"])
-            send(chat,"Отмечено выполненным." + (" Следующее повторение добавлено." if row["repeat_rule"] else "")); return
-        if action=="move":
-            due=parse_dt(rest)
-            if not due: send(chat,"Пример: /move 12 завтра в 16:00"); return
-            db.execute("UPDATE tasks SET due=?,reminded=0 WHERE id=?",(iso(due),tid)); db.commit(); send(chat,"Задача перенесена."); return
-        if action=="edit":
-            db.execute("UPDATE tasks SET title=? WHERE id=?",(rest,tid)); db.commit(); send(chat,"Название изменено."); return
-        if action=="priority":
-            val=rest.capitalize()
-            if val not in ("Низкий","Средний","Высокий"): send(chat,"Укажи: низкий, средний или высокий."); return
-            db.execute("UPDATE tasks SET priority=? WHERE id=?",(val,tid)); db.commit(); send(chat,"Приоритет изменён."); return
-        if action=="category":
-            db.execute("UPDATE tasks SET category=? WHERE id=?",(rest,tid)); db.commit(); send(chat,"Категория изменена."); return
-        if action=="repeat":
-            val=rest.lower()
-            if val not in ("daily","weekly","monthly","нет"): send(chat,"Варианты: daily, weekly, monthly, нет."); return
-            db.execute("UPDATE tasks SET repeat_rule=? WHERE id=?",( "" if val=="нет" else val,tid)); db.commit(); send(chat,"Повторение обновлено."); return
-        if action=="note":
-            db.execute("UPDATE tasks SET note=? WHERE id=?",(rest,tid)); db.commit(); send(chat,"Заметка к задаче сохранена."); return
+def split_pipe(value):
+    parts = [p.strip() for p in value.split("|", 1)]
+    return parts[0], parts[1] if len(parts) > 1 else ""
 
-    m=re.match(r"/search\s+(.+)",s,re.I)
-    if m:
-        q="%"+m.group(1)+"%"
-        rows=db.execute("SELECT * FROM tasks WHERE chat=? AND calendar=? AND (title LIKE ? OR note LIKE ?) ORDER BY due LIMIT 30",(chat,active_calendar(chat),q,q)).fetchall()
-        send(chat,"\n".join(task_line(r) for r in rows) if rows else "Ничего не найдено."); return
 
-    if low=="/shopping":
-        rows=db.execute("SELECT * FROM lists WHERE chat=? AND done=0 ORDER BY id",(chat,)).fetchall()
-        send(chat,"🛒 Покупки:\n"+"\n".join(f"{r['id']}. {r['item']}" for r in rows) if rows else "Список покупок пуст."); return
-    m=re.match(r"/buy\s+(.+)",s,re.I)
-    if m:
-        db.execute("INSERT INTO lists(chat,name,item,created) VALUES(?,?,?,?)",(chat,"Покупки",m.group(1),iso(now()))); db.commit(); send(chat,"Добавлено в список покупок."); return
-    m=re.match(r"/bought\s+(\d+)",low)
-    if m:
-        cur=db.execute("UPDATE lists SET done=1 WHERE id=? AND chat=?",(int(m.group(1)),chat)); db.commit()
-        send(chat,"Отмечено." if cur.rowcount else "Пункт не найден."); return
+def get_task(chat_id, task_id):
+    return sql("SELECT * FROM tasks WHERE id=? AND chat_id=?", (task_id, chat_id), one=True)
 
-    if low=="/notes":
-        rows=db.execute("SELECT * FROM notes WHERE chat=? ORDER BY id DESC LIMIT 20",(chat,)).fetchall()
-        send(chat,"\n".join(f"#{r['id']} {r['title']}: {r['body']}" for r in rows) if rows else "Заметок пока нет."); return
-    m=re.match(r"/newnote\s+(.+)",s,re.I)
-    if m:
-        parts=m.group(1).split("|",1); title=parts[0].strip(); body=parts[1].strip() if len(parts)>1 else ""
-        db.execute("INSERT INTO notes(chat,title,body,created) VALUES(?,?,?,?)",(chat,title,body,iso(now()))); db.commit(); send(chat,"Заметка сохранена."); return
 
-    if low=="/goals":
-        rows=db.execute("SELECT * FROM goals WHERE chat=? ORDER BY id",(chat,)).fetchall()
-        send(chat,"\n".join(f"#{r['id']} {r['title']} — {r['progress']}/{r['target']}" for r in rows) if rows else "Целей пока нет."); return
-    m=re.match(r"/goal\s+(.+)",s,re.I)
-    if m:
-        p=m.group(1).split("|",1); title=p[0].strip()
-        try: target=int(p[1].strip()) if len(p)>1 else 1
-        except ValueError: target=1
-        db.execute("INSERT INTO goals(chat,title,target,created) VALUES(?,?,?,?)",(chat,title,max(1,target),iso(now()))); db.commit(); send(chat,"Цель создана."); return
-    m=re.match(r"/progress\s+(\d+)\s+(\d+)",low)
-    if m:
-        cur=db.execute("UPDATE goals SET progress=MIN(target,progress+?) WHERE id=? AND chat=?",(int(m.group(2)),int(m.group(1)),chat)); db.commit()
-        send(chat,"Прогресс обновлён." if cur.rowcount else "Цель не найдена."); return
-
-    if low=="/stats":
-        total=db.execute("SELECT COUNT(*) FROM tasks WHERE chat=? AND calendar=?",(chat,active_calendar(chat))).fetchone()[0]
-        done=db.execute("SELECT COUNT(*) FROM tasks WHERE chat=? AND calendar=? AND done=1",(chat,active_calendar(chat))).fetchone()[0]
-        today=now().date().isoformat()
-        today_count=db.execute("SELECT COUNT(*) FROM tasks WHERE chat=? AND calendar=? AND substr(due,1,10)=?",(chat,active_calendar(chat),today)).fetchone()[0]
-        send(chat,f"📊 Статистика календаря «{active_calendar(chat)}»\nВсего задач: {total}\nВыполнено: {done}\nОсталось: {total-done}\nЗадач сегодня: {today_count}\nВыполнение: {round(done*100/total) if total else 0}%"); return
-
-    m=re.match(r"/timer\s+(\d+)(?:\s+(.+))?",s,re.I)
-    if m:
-        mins=max(1,min(1440,int(m.group(1)))); title=m.group(2) or "Таймер"
-        db.execute("INSERT OR REPLACE INTO timers(chat,title,due) VALUES(?,?,?)",(chat,title,iso(now()+timedelta(minutes=mins)))); db.commit()
-        send(chat,f"⏱ Таймер запущен на {mins} мин."); return
-    if low=="/stopwatch":
-        db.execute("INSERT OR REPLACE INTO timers(chat,title,due) VALUES(?,?,?)",(chat,"Секундомер",iso(now()+timedelta(hours=24)))); db.commit()
-        send(chat,"Секундомер условно запущен. Для остановки напиши /stoptimer; результат — время до остановки."); return
-    if low=="/stoptimer":
-        row=db.execute("SELECT * FROM timers WHERE chat=?",(chat,)).fetchone()
-        if not row: send(chat,"Таймер не запущен."); return
-        start=datetime.fromisoformat(row["due"])-timedelta(hours=24) if row["title"]=="Секундомер" else None
-        if start:
-            elapsed=int((now()-start).total_seconds()); db.execute("DELETE FROM timers WHERE chat=?",(chat,)); db.commit()
-            send(chat,f"Секундомер остановлен: {elapsed//60} мин {elapsed%60} сек.")
-        else: db.execute("DELETE FROM timers WHERE chat=?",(chat,)); db.commit(); send(chat,"Таймер остановлен.")
+def handle(chat_id, text):
+    text = text.strip()
+    if not text:
+        return
+    if not text.startswith("/"):
+        # Удобный короткий формат без отдельной команды.
+        m = re.match(r"^(.*)\s+\|\s+(сегодня|завтра|послезавтра|\d{1,2}[./]\d{1,2}.*)$", text, re.I)
+        if m:
+            title, when = m.group(1).strip(), m.group(2).strip()
+            if title:
+                task_id = add_task(chat_id, title, parse_datetime(when))
+                send(chat_id, f"Добавил задачу #{task_id}: {title}\n{human_dt(parse_datetime(when))}")
+            return
+        send(chat_id, "Я пока понимаю команды из списка. Отправь /help — там есть примеры.")
         return
 
-    m=re.match(r"/calendar\s+(.+)",s,re.I)
-    if m:
-        name=m.group(1).strip()
-        db.execute("UPDATE settings SET calendar=? WHERE chat=?",(name,chat)); db.commit(); send(chat,f"Активный календарь: {name}"); return
-    if low=="/calendars":
-        rows=db.execute("SELECT DISTINCT calendar FROM tasks WHERE chat=?",(chat,)).fetchall()
-        names=sorted(set([r[0] for r in rows]+[active_calendar(chat)]))
-        send(chat,"Календари:\n"+"\n".join("• "+n for n in names)+"\nЧтобы переключить: /calendar Название"); return
+    command, _, arg = text.partition(" ")
+    command = command.split("@")[0].lower()
+    arg = arg.strip()
 
-    m=re.match(r"/summary\s+(\d{1,2}:\d{2})\s+(\d{1,2}:\d{2})",s,re.I)
-    if m:
-        db.execute("UPDATE settings SET morning=?,evening=? WHERE chat=?",(m.group(1),m.group(2),chat)); db.commit()
-        send(chat,f"Сводки настроены: утренняя {m.group(1)}, вечерняя {m.group(2)} (МСК)."); return
-
-    if low=="/export":
-        rows=task_rows(chat,include_done=True)
-        out=io.StringIO(); w=csv.writer(out); w.writerow(["ID","Календарь","Задача","Дата и время МСК","Категория","Приоритет","Статус","Повтор","Заметка"])
-        for r in rows: w.writerow([r["id"],r["calendar"],r["title"],r["due"],r["category"],r["priority"],"Выполнено" if r["done"] else "Открыто",r["repeat_rule"],r["note"]])
-        send_file(chat,"ai_calendar_tasks.csv",out.getvalue().encode("utf-8-sig"),"Экспорт задач в CSV."); return
-    if low=="/backup":
-        data={}
-        for table in ("tasks","notes","lists","goals","settings"):
-            data[table]=[dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE chat=?",(chat,)).fetchall()]
-        send_file(chat,"ai_calendar_backup.json",json.dumps(data,ensure_ascii=False,indent=2).encode(),"Резервная копия. Храни её в надёжном месте."); return
-
-    if low in ("расписание","мои задачи"): command(chat,"/list"); return
-    send(chat,"Не понял запрос. Я работаю без ИИ, поэтому используй команды и примеры из /help.")
-
-def reminders_and_reports():
-    n=now()
-    # Due reminders: remind_minutes before task time, once per task.
-    rows=db.execute("SELECT * FROM tasks WHERE done=0 AND reminded=0").fetchall()
-    for r in rows:
-        due=datetime.fromisoformat(r["due"]).astimezone(TZ)
-        trigger=due-timedelta(minutes=r["reminder_minutes"])
-        if trigger<=n<due+timedelta(minutes=1):
+    if command in ("/start", "/help"):
+        send(chat_id, "Привет! Я AI Calendar — календарь и планировщик.\n\n" + help_text())
+    elif command == "/today":
+        d = now().date()
+        show_tasks(chat_id, list_tasks(chat_id, datetime.combine(d, dtime.min, TZ), datetime.combine(d + timedelta(days=1), dtime.min, TZ)), "📌 Сегодня")
+    elif command == "/tomorrow":
+        d = now().date() + timedelta(days=1)
+        show_tasks(chat_id, list_tasks(chat_id, datetime.combine(d, dtime.min, TZ), datetime.combine(d + timedelta(days=1), dtime.min, TZ)), "📌 Завтра")
+    elif command == "/week":
+        start = datetime.combine(now().date(), dtime.min, TZ)
+        show_tasks(chat_id, list_tasks(chat_id, start, start + timedelta(days=7)), "🗓 Расписание на 7 дней")
+    elif command == "/month":
+        start = datetime.combine(now().date(), dtime.min, TZ)
+        show_tasks(chat_id, list_tasks(chat_id, start, start + timedelta(days=31)), "🗓 Расписание на ближайшие 31 день")
+    elif command == "/list":
+        show_tasks(chat_id, list_tasks(chat_id), "📋 Все активные задачи")
+    elif command == "/add":
+        title, when = split_pipe(arg)
+        if not title or not when:
+            send(chat_id, "Формат: /add Название задачи | завтра 18:30")
+        else:
+            due = parse_datetime(when)
+            task_id = add_task(chat_id, title, due)
+            send(chat_id, f"✅ Добавил задачу #{task_id}\n{title}\n{human_dt(due)}")
+    elif command in ("/delete", "/done", "/undo"):
+        try:
+            task_id = int(arg.split()[0])
+        except (ValueError, IndexError):
+            send(chat_id, f"Формат: {command} ID")
+            return
+        row = get_task(chat_id, task_id)
+        if not row:
+            send(chat_id, "Не нашёл задачу с таким ID.")
+        elif command == "/delete":
+            sql("DELETE FROM tasks WHERE id=? AND chat_id=?", (task_id, chat_id))
+            send(chat_id, f"🗑 Задача #{task_id} удалена.")
+        else:
+            done = 1 if command == "/done" else 0
+            sql("UPDATE tasks SET done=?, reminded=0 WHERE id=? AND chat_id=?", (done, task_id, chat_id))
+            send(chat_id, "✅ Задача отмечена выполненной." if done else "Задача снова активна.")
+    elif command in ("/edit", "/move", "/priority", "/category", "/note", "/repeat"):
+        left, right = split_pipe(arg)
+        try:
+            task_id = int(left.split()[0])
+        except (ValueError, IndexError):
+            send(chat_id, f"Формат: {command} ID | значение")
+            return
+        row = get_task(chat_id, task_id)
+        if not row:
+            send(chat_id, "Не нашёл задачу с таким ID.")
+            return
+        if not right:
+            send(chat_id, f"Добавь значение после вертикальной черты. Пример: {command} {task_id} | значение")
+            return
+        if command == "/edit":
+            sql("UPDATE tasks SET title=? WHERE id=? AND chat_id=?", (right, task_id, chat_id))
+            msg = "Название задачи изменено."
+        elif command == "/move":
+            due = parse_datetime(right)
+            sql("UPDATE tasks SET due=?, reminded=0 WHERE id=? AND chat_id=?", (due.isoformat(), task_id, chat_id))
+            msg = "Задача перенесена на " + human_dt(due)
+        elif command == "/priority":
+            val = right.capitalize()
+            if val not in ("Низкий", "Средний", "Высокий"):
+                send(chat_id, "Приоритет: Низкий, Средний или Высокий.")
+                return
+            sql("UPDATE tasks SET priority=? WHERE id=? AND chat_id=?", (val, task_id, chat_id))
+            msg = "Приоритет обновлён."
+        elif command == "/category":
+            sql("UPDATE tasks SET category=? WHERE id=? AND chat_id=?", (right[:40], task_id, chat_id))
+            msg = "Категория обновлена."
+        elif command == "/note":
+            sql("UPDATE tasks SET note=? WHERE id=? AND chat_id=?", (right, task_id, chat_id))
+            msg = "Заметка сохранена."
+        else:
+            val = right.lower()
+            if val not in ("daily", "weekly", "monthly", "off", "нет"):
+                send(chat_id, "Повтор: daily, weekly, monthly или off.")
+                return
+            sql("UPDATE tasks SET repeat=? WHERE id=? AND chat_id=?", ("" if val in ("off", "нет") else val, task_id, chat_id))
+            msg = "Повтор задачи обновлён."
+        send(chat_id, "✅ " + msg)
+    elif command == "/search":
+        if not arg:
+            send(chat_id, "Формат: /search часть названия")
+        else:
+            rows = sql("SELECT * FROM tasks WHERE chat_id=? AND title LIKE ? ORDER BY due LIMIT 50",
+                       (chat_id, "%" + arg + "%"), all_rows=True)
+            show_tasks(chat_id, rows, "🔎 Результаты поиска")
+    elif command == "/remind":
+        try:
+            mins = int(arg)
+            if not 0 <= mins <= 1440:
+                raise ValueError()
+            sql("INSERT INTO settings(chat_id,reminder_minutes) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET reminder_minutes=excluded.reminder_minutes",
+                (chat_id, mins))
+            send(chat_id, f"Напоминание будет приходить за {mins} минут.")
+        except ValueError:
+            send(chat_id, "Формат: /remind 15 (от 0 до 1440 минут).")
+    elif command == "/shopping":
+        rows = sql("SELECT * FROM shopping WHERE chat_id=? AND bought=0 ORDER BY id", (chat_id,), all_rows=True)
+        send(chat_id, "🛒 Список покупок\n\n" + ("\n".join(f'▫️ #{r["id"]} {r["item"]}' for r in rows) if rows else "Список пуст."))
+    elif command == "/buy":
+        if not arg:
+            send(chat_id, "Формат: /buy Молоко")
+        else:
+            sql("INSERT INTO shopping(chat_id,item,created) VALUES(?,?,?)", (chat_id, arg, now().isoformat()))
+            send(chat_id, "Добавил в список покупок: " + arg)
+    elif command == "/bought":
+        try:
+            item_id = int(arg)
+            sql("UPDATE shopping SET bought=1 WHERE id=? AND chat_id=?", (item_id, chat_id))
+            send(chat_id, "Покупка отмечена. Если ID был верным, она убрана из активного списка.")
+        except ValueError:
+            send(chat_id, "Формат: /bought ID")
+    elif command == "/notes":
+        rows = sql("SELECT * FROM notes WHERE chat_id=? ORDER BY id DESC LIMIT 30", (chat_id,), all_rows=True)
+        send(chat_id, "📝 Заметки\n\n" + ("\n\n".join(f'#{r["id"]} {r["title"]}\n{r["body"]}' for r in rows) if rows else "Заметок пока нет."))
+    elif command == "/newnote":
+        title, body = split_pipe(arg)
+        if not title or not body:
+            send(chat_id, "Формат: /newnote Заголовок | текст заметки")
+        else:
+            sql("INSERT INTO notes(chat_id,title,body,created) VALUES(?,?,?,?)", (chat_id, title, body, now().isoformat()))
+            send(chat_id, "Заметка сохранена.")
+    elif command == "/goals":
+        rows = sql("SELECT * FROM goals WHERE chat_id=? ORDER BY id DESC", (chat_id,), all_rows=True)
+        send(chat_id, "🎯 Цели\n\n" + ("\n".join(f'#{r["id"]} {r["title"]}: {r["progress"]}/{r["target"]}' for r in rows) if rows else "Целей пока нет."))
+    elif command == "/goal":
+        title, target = split_pipe(arg)
+        try:
+            target_n = int(target)
+            if not title or target_n < 1:
+                raise ValueError()
+            sql("INSERT INTO goals(chat_id,title,target,created) VALUES(?,?,?,?)", (chat_id, title, target_n, now().isoformat()))
+            send(chat_id, "Цель добавлена.")
+        except ValueError:
+            send(chat_id, "Формат: /goal Прочитать книги | 12")
+    elif command == "/progress":
+        ident, value = split_pipe(arg)
+        try:
+            goal_id, progress = int(ident), int(value)
+            sql("UPDATE goals SET progress=? WHERE id=? AND chat_id=?", (max(0, progress), goal_id, chat_id))
+            send(chat_id, "Прогресс обновлён.")
+        except ValueError:
+            send(chat_id, "Формат: /progress ID | число")
+    elif command == "/stats":
+        total = sql("SELECT COUNT(*) n FROM tasks WHERE chat_id=?", (chat_id,), one=True)["n"]
+        done = sql("SELECT COUNT(*) n FROM tasks WHERE chat_id=? AND done=1", (chat_id,), one=True)["n"]
+        active = total - done
+        shopping = sql("SELECT COUNT(*) n FROM shopping WHERE chat_id=? AND bought=0", (chat_id,), one=True)["n"]
+        goals = sql("SELECT COUNT(*) n FROM goals WHERE chat_id=?", (chat_id,), one=True)["n"]
+        send(chat_id, f"📊 Статистика\n\nВсего задач: {total}\nВыполнено: {done}\nАктивных: {active}\nПокупок в списке: {shopping}\nЦелей: {goals}")
+    elif command == "/timer":
+        parts = arg.split("|", 1)
+        try:
+            mins = int(parts[0].strip())
+            if not 1 <= mins <= 10080:
+                raise ValueError()
+            title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "Таймер"
+            due = now() + timedelta(minutes=mins)
+            sql("INSERT INTO tasks(chat_id,title,due,category,created) VALUES(?,?,?,?,?)",
+                (chat_id, "⏱ " + title, due.isoformat(), "Таймер", now().isoformat()))
+            send(chat_id, f"Таймер запущен на {mins} мин. Напомню в {due.strftime('%H:%M')}.")
+        except ValueError:
+            send(chat_id, "Формат: /timer 10 | Название")
+    elif command == "/stopwatch":
+        sql("INSERT INTO settings(chat_id) VALUES(?) ON CONFLICT(chat_id) DO NOTHING", (chat_id,))
+        sql("UPDATE settings SET last_evening=? WHERE chat_id=?", ("STOPWATCH:" + now().isoformat(), chat_id))
+        send(chat_id, "Секундомер запущен. Для остановки отправь /stoptimer.")
+    elif command == "/stoptimer":
+        row = get_settings(chat_id)
+        marker = row["last_evening"]
+        if marker.startswith("STOPWATCH:"):
             try:
-                send(r["chat"],f"🔔 Скоро задача #{r['id']}: {r['title']}\nВремя: {due:%d.%m %H:%M} МСК")
-                db.execute("UPDATE tasks SET reminded=1 WHERE id=?",(r["id"],)); db.commit()
-            except Exception as e: print("Reminder error",e)
-    # Timers
-    for r in db.execute("SELECT * FROM timers").fetchall():
-        due=datetime.fromisoformat(r["due"]).astimezone(TZ)
-        if due<=n:
-            send(r["chat"],f"⏰ Время вышло: {r['title']}")
-            db.execute("DELETE FROM timers WHERE chat=?",(r["chat"],)); db.commit()
-    # Daily morning/evening summaries, sent once per date.
-    for st in db.execute("SELECT * FROM settings").fetchall():
-        for kind,clock in (("morning",st["morning"]),("evening",st["evening"])):
-            if n.strftime("%H:%M")!=clock: continue
-            if db.execute("SELECT 1 FROM summary_log WHERE chat=? AND day=? AND kind=?",(st["chat"],n.date().isoformat(),kind)).fetchone(): continue
-            a=n.replace(hour=0,minute=0,second=0,microsecond=0)
-            if kind=="morning":
-                rows=task_rows(st["chat"],a,a+timedelta(days=1))
-                msg="☀️ План на сегодня:\n"+("\n".join(task_line(x) for x in rows) if rows else "На сегодня задач нет.")
-            else:
-                rows=task_rows(st["chat"],a,a+timedelta(days=1),include_done=True)
-                done=sum(1 for x in rows if x["done"])
-                msg=f"🌙 Итоги дня: выполнено {done} из {len(rows)} задач."
-            send(st["chat"],msg)
-            db.execute("INSERT INTO summary_log(chat,day,kind) VALUES(?,?,?)",(st["chat"],n.date().isoformat(),kind)); db.commit()
+                started = datetime.fromisoformat(marker.replace("STOPWATCH:", ""))
+                seconds = int((now() - started).total_seconds())
+                sql("UPDATE settings SET last_evening='' WHERE chat_id=?", (chat_id,))
+                send(chat_id, f"Секундомер остановлен: {seconds // 60} мин. {seconds % 60} сек.")
+            except Exception:
+                send(chat_id, "Не удалось прочитать время секундомера.")
+        else:
+            send(chat_id, "Секундомер сейчас не запущен. Таймеры-задачи можно удалить командой /delete ID.")
+    elif command == "/summary":
+        d = now().date()
+        rows = list_tasks(chat_id, datetime.combine(d, dtime.min, TZ), datetime.combine(d + timedelta(days=1), dtime.min, TZ))
+        done = sql("SELECT COUNT(*) n FROM tasks WHERE chat_id=? AND done=1 AND due>=? AND due<?",
+                   (chat_id, datetime.combine(d, dtime.min, TZ).isoformat(), datetime.combine(d + timedelta(days=1), dtime.min, TZ).isoformat()), one=True)["n"]
+        send(chat_id, f"🌅 Сводка на {d.strftime('%d.%m.%Y')}\nАктивных задач: {len(rows)}\nВыполнено: {done}\n\n" +
+             ("\n\n".join(task_line(r) for r in rows) if rows else "Свободный день — задач нет."))
+    elif command == "/export":
+        rows = sql("SELECT id,title,due,done,priority,category,note,repeat FROM tasks WHERE chat_id=? ORDER BY due", (chat_id,), all_rows=True)
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["ID", "Задача", "Дата", "Выполнена", "Приоритет", "Категория", "Заметка", "Повтор"])
+        for r in rows:
+            writer.writerow([r["id"], r["title"], r["due"], r["done"], r["priority"], r["category"], r["note"], r["repeat"]])
+        send_document(chat_id, "ai_calendar_tasks.csv", "\ufeff" + out.getvalue(), "Экспорт задач")
+    elif command == "/backup":
+        data = {}
+        for table in ("tasks", "notes", "shopping", "goals", "settings"):
+            data[table] = [dict(r) for r in sql(f"SELECT * FROM {table} WHERE chat_id=?", (chat_id,), all_rows=True)] if table != "settings" else ([dict(get_settings(chat_id))])
+        send_document(chat_id, "ai_calendar_backup.json", json.dumps(data, ensure_ascii=False, indent=2), "Резервная копия AI Calendar")
+    else:
+        send(chat_id, "Неизвестная команда. Отправь /help, чтобы увидеть список.")
 
-def main():
-    init_db(); print("AI Calendar started (Europe/Moscow)")
-    offset=None; last_check=0
+
+def reminder_loop():
     while True:
         try:
-            result=api("getUpdates",{"timeout":20,"offset":offset or 0,"allowed_updates":json.dumps(["message","edited_message"])})
-            for upd in result.get("result",[]):
-                offset=upd["update_id"]+1
-                msg=upd.get("message") or upd.get("edited_message")
-                if msg and msg.get("text") and msg.get("chat"):
-                    command(msg["chat"]["id"],msg["text"])
-            if time.time()-last_check>=10:
-                reminders_and_reports(); last_check=time.time()
-        except Exception as e:
-            print("Bot error:",repr(e)); time.sleep(5)
+            current = now()
+            rows = sql("SELECT * FROM tasks WHERE done=0 AND reminded=0", all_rows=True)
+            for row in rows:
+                due = datetime.fromisoformat(row["due"])
+                settings = get_settings(row["chat_id"])
+                minutes = settings["reminder_minutes"]
+                delta = (due - current).total_seconds()
+                if 0 <= delta <= minutes * 60:
+                    send(row["chat_id"], f'⏰ Напоминание!\n{row["title"]}\nНачало: {human_dt(row["due"])}')
+                    sql("UPDATE tasks SET reminded=1 WHERE id=?", (row["id"],))
+                elif delta < 0:
+                    # Просроченная задача не засыпает чат повторными сообщениями.
+                    sql("UPDATE tasks SET reminded=1 WHERE id=?", (row["id"],))
+            # Повторяющиеся задачи создаются после выполнения исходной.
+            completed = sql("SELECT * FROM tasks WHERE done=1 AND repeat!=''", all_rows=True)
+            for row in completed:
+                marker = row["note"]
+                if marker.startswith("[repeat-created]"):
+                    continue
+                old_due = datetime.fromisoformat(row["due"])
+                if row["repeat"] == "daily":
+                    new_due = old_due + timedelta(days=1)
+                elif row["repeat"] == "weekly":
+                    new_due = old_due + timedelta(days=7)
+                else:
+                    new_due = old_due + timedelta(days=30)
+                sql("INSERT INTO tasks(chat_id,title,due,priority,category,note,repeat,created) VALUES(?,?,?,?,?,?,?,?)",
+                    (row["chat_id"], row["title"], new_due.isoformat(), row["priority"], row["category"], row["note"], row["repeat"], now().isoformat()))
+                sql("UPDATE tasks SET repeat='', note=? WHERE id=?", ("[repeat-created]" + row["note"], row["id"]))
+        except Exception as exc:
+            print("reminder loop error:", exc)
+        time.sleep(20)
 
-if __name__=="__main__":
+
+def main():
+    init_db()
+    threading.Thread(target=reminder_loop, daemon=True).start()
+    print("AI Calendar запущен. Ожидаю сообщения...")
+    offset = None
+    while True:
+        try:
+            params = {"timeout": POLL_TIMEOUT, "allowed_updates": json.dumps(["message"])}
+            if offset is not None:
+                params["offset"] = offset
+            updates = api("getUpdates", params, timeout=POLL_TIMEOUT + 10)
+            for update in updates:
+                offset = update["update_id"] + 1
+                message = update.get("message") or {}
+                chat = message.get("chat") or {}
+                chat_id = chat.get("id")
+                body = message.get("text", "")
+                if chat_id and body:
+                    try:
+                        handle(chat_id, body)
+                    except Exception as exc:
+                        print("command error:", repr(exc))
+                        send(chat_id, "Произошла ошибка при обработке команды. Проверь формат и попробуй ещё раз. Если повторяется — сообщи, какую команду отправил.")
+        except Exception as exc:
+            print("polling error:", repr(exc))
+            time.sleep(5)
+
+
+if __name__ == "__main__":
     main()
