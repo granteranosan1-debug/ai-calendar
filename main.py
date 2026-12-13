@@ -138,7 +138,9 @@ def parse_day(text):
 
 
 def parse_time(text):
-    m = re.search(r"\b(?:в\s*)?([01]?\d|2[0-3]):([0-5]\d)\b", text.lower())
+    # Для времени используем точку: 15.30. Требуем «в», чтобы не путать
+    # время с датой формата 15.12.
+    m = re.search(r"\bв\s*([01]?\d|2[0-3])\.([0-5]\d)\b", text.lower())
     if not m:
         m = re.search(r"\b(?:в\s+)([01]?\d|2[0-3])\s*(?:час(?:а|ов)?|ч)\b", text.lower())
     if m:
@@ -148,7 +150,7 @@ def parse_time(text):
 
 def clean_title(text):
     text = re.sub(r"\b(сегодня|завтра|послезавтра)\b", " ", text, flags=re.I)
-    text = re.sub(r"\b(?:в\s*)?(?:[01]?\d|2[0-3]):[0-5]\d\b", " ", text, flags=re.I)
+    text = re.sub(r"\bв\s*(?:[01]?\d|2[0-3])\.[0-5]\d\b", " ", text, flags=re.I)
     text = re.sub(r"\b\d{1,2}[./]\d{1,2}(?:[./]\d{4})?\b", " ", text)
     text = re.sub(r"\b(понедельник|вторник|среду?|четверг|пятницу?|субботу?|воскресенье)\b", " ", text, flags=re.I)
     text = re.sub(r"^\s*(добавь|добавить|создай|запланируй|поставь|задача)\s*", "", text, flags=re.I)
@@ -191,8 +193,8 @@ def help_message():
     return """Я постарался сделать календарь простым 🙂
 
 Просто напиши задачу обычными словами:
-• Завтра в 15:00 встреча с врачом
-• Купить подарок 20.12 в 18:30
+• Завтра в 15.00 встреча с врачом
+• Купить подарок 20.12 в 18.30
 • В понедельник в 09:00 подготовить проект
 
 Можно и без команды. Если даты или времени не хватит, я уточню.
@@ -227,9 +229,9 @@ def start_add(chat_id, initial=""):
         set_state(chat_id, "need_date_time", title)
         if day:
             set_state(chat_id, "need_time", title, day.isoformat())
-            send(chat_id, f"Задача: «{title}».\nНа какую дату и время её поставить? Время можно написать, например, 16:30.")
+            send(chat_id, f"Задача: «{title}».\nНа какую дату и время её поставить? Время можно написать, например, 16.30.")
         else:
-            send(chat_id, f"Записал название: «{title}».\nНа какой день и во сколько поставить задачу? Например: завтра в 16:30.")
+            send(chat_id, f"Записал название: «{title}».\nНа какой день и во сколько поставить задачу? Например: завтра в 16.30.")
     else:
         set_state(chat_id, "need_title")
         send(chat_id, "Какую задачу добавить? Напиши её обычными словами.")
@@ -301,7 +303,7 @@ def handle_text(chat_id, text):
                 return
             if not tm:
                 set_state(chat_id, "need_time", state["draft_title"], day.isoformat())
-                send(chat_id, "А во сколько? Например: 09:30.")
+                send(chat_id, "А во сколько? Например: 09.30.")
                 return
             due = datetime.combine(day, dtime(tm[0], tm[1]), TZ)
             ident = add_task(chat_id, state["draft_title"], due)
@@ -388,7 +390,7 @@ def handle_text(chat_id, text):
         elif title and (day or tm):
             start_add(chat_id, raw)
         else:
-            send(chat_id, "Не совсем понял запрос. Нажми «Добавить задачу» или напиши, например:\n«Завтра в 15:00 встреча с врачом».\n\nДля подсказки отправь «Помощь».")
+            send(chat_id, "Не совсем понял запрос. Нажми «Добавить задачу» или напиши, например:\n«Завтра в 15.00 встреча с врачом».\n\nДля подсказки отправь «Помощь».")
 
 
 def handle_callback(callback):
