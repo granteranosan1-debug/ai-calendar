@@ -139,4 +139,233 @@ def parse_date_time(raw_text):
                         int(match.group(1))
                     )
                 target_date = candidate
-            except ValueError:
+            except ValueError:pass
+            break
+
+    for word, weekday in WEEKDAYS.items():
+        if re.search(rf"\b{word}\b", text):
+            days = (weekday - current.weekday()) % 7
+            if days == 0:
+                days = 7
+            if "следующ" in text and days < 7:
+                days += 7
+            target_date = current.date() + timedelta(days=days)
+            break
+
+    hour, minute = 9, 0
+
+    time_match = re.search(
+        r"\b(?:в\s*)?(\d{1,2})[:.](\d{2})\b",
+        text
+    )
+
+    if time_match:
+        hour = int(time_match.group(1))
+        minute = int(time_match.group(2))
+    else:
+        simple_time = re.search(
+            r"\bв\s+(\d{1,2})\s*(?:час(?:а|ов)?)?\b",
+            text
+        )
+        if simple_time:
+            hour = int(simple_time.group(1))
+
+        if "утром" in text:
+            hour = 9
+        elif "днем" in text or "днём" in text:
+            hour = 14
+        elif "вечером" in text:
+            hour = 19
+        elif "ночью" in text:
+            hour = 21
+
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        hour, minute = 9, 0
+
+    return datetime.combine(
+        target_date,
+        dt_time(hour, minute),
+        TZ
+    )
+
+def clean_task_text(raw_text):
+    text = raw_text.strip()
+
+    patterns = [
+        r"\bпослезавтра\b",
+        r"\bзавтра\b",
+        r"\bсегодня\b",
+        r"\b(?:в|на)\s+(?:следующ(?:ий|ую|ее|ей)?\s+)?(?:понедельник\w*|вторник\w*|сред\w*|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)\b",
+        r"\b\d{1,2}[./]\d{1,2}(?:[./]\d{4})?\b",
+        r"\b\d{1,2}\s+(?:января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\b",
+        r"\b(?:в\s*)?\d{1,2}[:.]\d{2}\b",
+        r"\bв\s+\d{1,2}\s*(?:час(?:а|ов)?)?\b",
+        r"\b(?:утром|днем|днём|вечером|ночью)\b"
+    ]
+
+    for pattern in patterns:
+        text = re.sub(pattern, " ", text, flags=re.IGNORECASE)
+
+    text = re.sub(r"\s+", " ", text).strip(" ,—-:;.")
+    return text or raw_text.strip()
+
+def add_task(chat_id, raw_text):
+    due = parse_date_time(raw_text)
+    task_text = clean_task_text(raw_text)
+
+    db.execute(
+        """INSERT INTO tasks
+        (chat_id, task, due_at, reminder_sent)
+        VALUES (?, ?, ?, 0)""",
+        (chat_id, task_text, due.isoformat())
+    )
+    db.commit()
+
+    send(
+        chat_id,
+        "✅ Задача добавлена!\n\n"
+        f"📝 {task_text}\n"
+        f"📅 {due.strftime('%d.%m.%Y')}\n"
+        f"🕒 {due.strftime('%H:%M')} по Москве\n\n"
+        "Я напомню тебе об этой задаче."
+    )
+
+def show_tasks(chat_id, start_date, end_date=None, title="Задачи"):
+    if end_date is None:
+        end_date = start_date
+
+    start = datetime.combine(
+        start_date, dt_time.min, TZ
+    ).isoformat()
+
+    end = datetime.combine(
+        end_date + timedelta(days=1), dt_time.min, TZ
+    ).isoformat()
+
+    rows = db.execute(
+        """SELECT id, task, due_at FROM tasks
+        WHERE chat_id=? AND due_at>=? AND due_at<?
+        ORDER BY due_at""",
+        (chat_id, start, end)
+    ).fetchall()
+
+    if not rows:
+        send(chat_id, f"{title}: задач пока нет.")
+        return
+
+    result = f"{title}:\n\n"
+
+    for task_id, task, due_at in rows:
+        due = datetime.fromisoformat(due_at).astimezone(TZ)
+        result += (
+            f"{due.strftime('%d.%m, %H:%M')} — "
+            f"{task} (№{task_id})\n"
+        )
+
+    send(chat_id, result)
+
+def handle(message):
+    chat_id = message["chat"]["id"]
+    text = message.get("text", "").strip()
+
+    if not text:
+        return
+
+    if text in ["/start", "/help", "❓ Помощь"]:
+        send(
+            chat_id,
+            "👋 Добро пожаловать в AI Calendar!\n\n"
+            "Пиши задачи обычными словами:\n\n"
+            "• Завтра в 15:00 сходить в спортзал\n"
+            "• В следующую пятницу вечером купить подарок\n"
+            "• 20.12 в 10:30 записаться к врачу\n\n"
+            "Время календаря — московское (UTC+3)."
+        )
+        return
+
+    if text in ["📅 Сегодня", "/today"]:
+        show_tasks(chat_id,
+            now_moscow().date(),
+            title="📅 Сегодня"
+        )
+        return
+
+    if text in ["☀️ Завтра", "/tomorrow"]:
+        show_tasks(
+            chat_id,
+            now_moscow().date() + timedelta(days=1),
+            title="☀️ Завтра"
+        )
+        return
+
+    if text in ["📆 На неделю", "/week"]:
+        today = now_moscow().date()
+        show_tasks(
+            chat_id,
+            today,
+            today + timedelta(days=6),
+            title="📆 Ближайшие 7 дней"
+        )
+        return
+
+    if text == "➕ Добавить задачу":
+        send(
+            chat_id,
+            "Напиши задачу, например:\n"
+            "Завтра в 15:00 тренировка."
+        )
+        return
+
+    add_task(chat_id, text)
+
+def send_due_reminders():
+    now = now_moscow()
+
+    rows = db.execute(
+        """SELECT id, chat_id, task FROM tasks
+        WHERE reminder_sent=0
+        AND due_at IS NOT NULL
+        AND due_at<=?""",
+        (now.isoformat(),)
+    ).fetchall()
+
+    for task_id, chat_id, task in rows:
+        try:
+            send(
+                chat_id,
+                f"🔔 Напоминание!\n\nПора: {task}"
+            )
+            db.execute(
+                "UPDATE tasks SET reminder_sent=1 WHERE id=?",
+                (task_id,)
+            )
+            db.commit()
+        except Exception as error:
+            print("Ошибка напоминания:", error)
+
+def main():
+    print("AI Calendar запущен! Москва UTC+3")
+    offset = None
+
+    while True:
+        try:
+            send_due_reminders()
+
+            data = {"timeout": 20}
+            if offset is not None:
+                data["offset"] = offset
+
+            updates = telegram("getUpdates", data)
+
+            for update in updates.get("result", []):
+                offset = update["update_id"] + 1
+
+                if "message" in update:
+                    handle(update["message"])
+
+        except Exception as error:
+            print("Ошибка:", error)
+            time.sleep(3)
+
+if __name__ == "__main__":
+    main()
