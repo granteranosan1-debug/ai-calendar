@@ -5,7 +5,7 @@ import urllib.request
 import urllib.parse
 import time
 
-TOKEN = os.getenv("BOT_TOKEN")
+TOKEN = os.getenv("AI_CALENDAR_BOT_TOKEN")
 
 if not TOKEN:
     raise RuntimeError("Не задан токен Telegram-бота")
