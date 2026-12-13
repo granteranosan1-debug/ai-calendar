@@ -401,6 +401,76 @@ def get_week_info(chat_id, on_date=None):
 def week_type_label(value):
     return "круглая 🔵" if value == "round" else "квадратная 🟪"
 
+
+def bulk_schedule_items():
+    items = []
+    for number in (1, 2, 3):
+        for day in range(7):
+            items.append(("number", number, "any", day))
+    for typ in ("round", "square"):
+        for day in range(7):
+            items.append(("type", 0, typ, day))
+    return items
+
+def bulk_prompt(item):
+    kind, number, typ, day = item
+    day_name = WEEKDAY_NAMES[day]
+    if kind == "number":
+        return f"Какие пары у тебя в {number} неделю, {day_name}?"
+    return f"Какие пары в {week_type_label(typ)}, {day_name} (для всех номеров недель)?"
+
+def start_bulk_schedule(chat_id):
+    items = bulk_schedule_items()
+    payload = {"index": 0, "items": []}
+    query("INSERT INTO schedule_flow(chat_id,stage,payload) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload",
+          (chat_id, "bulk_schedule", json.dumps(payload, ensure_ascii=False)))
+    send(chat_id, "🎓 Заполним расписание целиком.\n\nДля каждого дня напиши пары в формате:\n09.00-10.30 Математика; 10.40-12.10 История\n\nЕсли пар нет — напиши «нет». Можно указать только начало пары: 09.00 Математика.\n\n" + bulk_prompt(items[0]) + "\n\nВ любой момент можно написать /cancel.")
+
+def parse_bulk_lessons(raw):
+    if raw.strip().lower() in ("нет", "нет пар", "пусто", "-"):
+        return []
+    chunks = [x.strip() for x in re.split(r"[;\n]+", raw) if x.strip()]
+    parsed = []
+    for chunk in chunks:
+        m = re.match(r"^([01]?\d|2[0-3])\.([0-5]\d)(?:\s*[-–]\s*([01]?\d|2[0-3])\.([0-5]\d))?\s+(.+)$", chunk)
+        if not m:
+            return None
+        start = f"{int(m.group(1)):02d}.{m.group(2)}"
+        end = f"{int(m.group(3)):02d}.{m.group(4)}" if m.group(3) else ""
+        subject = m.group(5).strip()
+        if not subject:
+            return None
+        parsed.append((start, end, subject))
+    return parsed
+
+def bulk_schedule_step(chat_id, data, raw):
+    items = bulk_schedule_items()
+    index = int(data.get("index", 0))
+    parsed = parse_bulk_lessons(raw)
+    if parsed is None:
+        send(chat_id, "Не понял запись. Напиши так: 09.00-10.30 Математика; 10.40-12.10 История. Если пар нет — «нет».")
+        return True
+    kind, number, typ, day = items[index]
+    for start, end, subject in parsed:
+        data.setdefault("items", []).append({"number": number, "type": typ, "day": day, "start": start, "end": end, "subject": subject})
+    index += 1
+    if index >= len(items):
+        saved = 0
+        for lesson in data.get("items", []):
+            exists = query("SELECT id FROM lessons WHERE chat_id=? AND week_number=? AND week_type=? AND weekday=? AND subject=? AND start_time=? AND end_time=?",
+                (chat_id, lesson["number"], lesson["type"], lesson["day"], lesson["subject"], lesson["start"], lesson["end"]), one=True)
+            if not exists:
+                query("INSERT INTO lessons(chat_id,week_number,week_type,weekday,subject,start_time,end_time,room,teacher) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (chat_id, lesson["number"], lesson["type"], lesson["day"], lesson["subject"], lesson["start"], lesson["end"], "", ""))
+                saved += 1
+        query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
+        send(chat_id, f"✅ Полное расписание заполнено! Добавлено пар: {saved}.\n\nТеперь /timetable покажет расписание на текущую неделю. Если нужно изменить отдельную пару, используй /addlesson.")
+        return True
+    data["index"] = index
+    query("UPDATE schedule_flow SET payload=? WHERE chat_id=?", (json.dumps(data, ensure_ascii=False), chat_id))
+    send(chat_id, bulk_prompt(items[index]) + "\n\nНапоминание: формат 09.00-10.30 Предмет; 10.40-12.10 Другой предмет. Если пар нет — «нет».")
+    return True
+
 def start_schedule_setup(chat_id):
     query("INSERT INTO schedule_flow(chat_id,stage,payload) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload",
           (chat_id, "setup_number", "{}"))
@@ -409,7 +479,7 @@ def start_schedule_setup(chat_id):
 def start_lesson_flow(chat_id):
     query("INSERT INTO schedule_flow(chat_id,stage,payload) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload",
           (chat_id, "lesson_number", "{}"))
-    send(chat_id, "Для какого номера недели добавить пару? Напиши 1, 2, 3 или «любая» (если номер не важен).")
+    send(chat_id, "Для каких номеров недель добавить пару? Напиши 1, 2, 3 или несколько через запятую (например 2,3). Можно написать «любая».")
 
 def schedule_flow_step(chat_id, raw):
     row = query("SELECT * FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True)
@@ -460,12 +530,13 @@ def schedule_flow_step(chat_id, raw):
         return True
     if stage == "lesson_number":
         if value.lower() in ("любая", "любой", "все", "все недели", "неважно"):
-            data["number"] = 0
-        elif value in ("1", "2", "3"):
-            data["number"] = int(value)
+            data["numbers"] = [0]
         else:
-            send(chat_id, "Укажи 1, 2, 3 или «любая».")
-            return True
+            parts = [x.strip() for x in re.split(r"[,; ]+", value) if x.strip()]
+            if not parts or any(x not in ("1", "2", "3") for x in parts):
+                send(chat_id, "Укажи 1, 2, 3 или несколько через запятую, например 2,3. Можно написать «любая».")
+                return True
+            data["numbers"] = sorted(set(int(x) for x in parts))
         query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("lesson_type", json.dumps(data), chat_id))
         send(chat_id, "Какой тип недели? Напиши «круглая», «квадратная» или «любая» (если тип не важен).")
         return True
@@ -515,11 +586,15 @@ def schedule_flow_step(chat_id, raw):
         return True
     if stage == "lesson_teacher":
         data["teacher"] = "" if value.lower() == "нет" else value
-        query("INSERT INTO lessons(chat_id,week_number,week_type,weekday,subject,start_time,end_time,room,teacher) VALUES(?,?,?,?,?,?,?,?,?)",
-              (chat_id, data["number"], data["type"], data["day"], data["subject"], data["start"], data.get("end", ""), data.get("room", ""), data.get("teacher", "")))
+        numbers = data.get("numbers", [data.get("number", 0)])
+        types = ["round", "square"] if data["type"] == "any" else [data["type"]]
+        for number in numbers:
+            for typ in types:
+                query("INSERT INTO lessons(chat_id,week_number,week_type,weekday,subject,start_time,end_time,room,teacher) VALUES(?,?,?,?,?,?,?,?,?)",
+                      (chat_id, number, typ, data["day"], data["subject"], data["start"], data.get("end", ""), data.get("room", ""), data.get("teacher", "")))
         query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
-        number_label = f"неделя №{data['number']}" if data['number'] else "любой номер недели"
-        type_label = week_type_label(data['type']) if data['type'] != "any" else "любой тип недели"
+        number_label = "любая неделя" if numbers == [0] else "недели №" + ", №".join(str(n) for n in numbers)
+        type_label = "круглая и квадратная" if data['type'] == "any" else week_type_label(data['type'])
         send(chat_id, f"✅ Добавил пару: {number_label}, {type_label}, {WEEKDAY_NAMES[data['day']]}, {data['start']} — {data['subject']}.")
         return True
     return False
@@ -576,7 +651,7 @@ def show_timetable_week(chat_id, start=None):
     send(chat_id, "🗓 Учебное расписание на неделю\n\n" + "\n".join(parts))
 
 def schedule_help(chat_id):
-    send(chat_id, "🎓 Учебное расписание\n\n/weeksetup — указать текущую неделю №1/2/3, тип (круглая/квадратная) и понедельник начала отсчёта.\n/addlesson — добавить пару пошагово. Для номера и типа недели можно выбрать «любая» независимо друг от друга (например, неделя №1 любого типа или анатомия на все круглые недели).\n/timetable — расписание на текущую неделю.\n\nЧтобы посмотреть пары: «пары сегодня», «пары завтра» или «пары в следующий вторник».\n\nЦиклы независимы: номер 1→2→3→1, тип круглая↔квадратная. Команда /cancel отменяет текущий ввод.")
+    send(chat_id, "🎓 Учебное расписание\n\n/weeksetup — указать текущую неделю №1/2/3, тип (круглая/квадратная) и понедельник начала отсчёта.\n/filltimetable — быстро заполнить всё расписание по дням для недель №1, №2, №3, затем для круглых и квадратных недель.\n/addlesson — добавить одну пару пошагово. Для номера и типа недели можно выбрать «любая» независимо друг от друга.\n/timetable — расписание на текущую неделю.\n\nЧтобы посмотреть пары: «пары сегодня», «пары завтра» или «пары в следующий вторник».\n\nЦиклы независимы: номер 1→2→3→1, тип круглая↔квадратная. Команда /cancel отменяет текущий ввод.")
 
 
 def handle_text(chat_id, text):
@@ -586,13 +661,26 @@ def handle_text(chat_id, text):
     # Сначала обрабатываем отдельный диалог учебного расписания.
     if low == "/weeksetup":
         start_schedule_setup(chat_id); return
+    if low in ("/filltimetable", "/bulk_schedule", "заполнить расписание"):
+        start_bulk_schedule(chat_id); return
     if low == "/addlesson":
         start_lesson_flow(chat_id); return
     if low == "/timetable" or raw == "🎓 Учебное расписание":
         show_timetable_week(chat_id); return
     if low in ("/schedule", "расписание занятий", "учебное расписание"):
         schedule_help(chat_id); return
-    if query("SELECT chat_id FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True):
+    flow_row = query("SELECT * FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True)
+    if flow_row and flow_row["stage"] == "bulk_schedule":
+        if raw.lower() in ("/cancel", "отмена", "cancel"):
+            query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
+            send(chat_id, "Заполнение расписания отменено.")
+            return
+        try:
+            bulk_data = json.loads(flow_row["payload"] or "{}")
+        except Exception:
+            bulk_data = {"index": 0, "items": []}
+        if bulk_schedule_step(chat_id, bulk_data, raw): return
+    if flow_row:
         if schedule_flow_step(chat_id, raw): return
     if re.search(r"\bпары\b", low):
         d = parse_day(raw) or now().date()
