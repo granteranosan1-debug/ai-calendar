@@ -32,6 +32,7 @@ MENU = {
         [{"text": "🗓 Неделя"}, {"text": "📆 Месяц"}],
         [{"text": "➕ Добавить задачу"}, {"text": "🗑 Удалить задачу"}],
         [{"text": "📋 Все задачи"}, {"text": "🎓 Учебное расписание"}],
+        [{"text": "➕ Добавить пару"}, {"text": "📝 Добавить отработку"}],
         [{"text": "❓ Помощь"}],
     ],
     "resize_keyboard": True
@@ -82,6 +83,16 @@ def init_db():
             chat_id INTEGER PRIMARY KEY,
             stage TEXT NOT NULL,
             payload TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE IF NOT EXISTS one_off_lessons(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            lesson_date TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL DEFAULT '',
+            room TEXT NOT NULL DEFAULT '',
+            teacher TEXT NOT NULL DEFAULT ''
         );
         """)
         # Миграция старой базы: добавляем срок жизни незавершённого диалога.
@@ -294,7 +305,8 @@ def help_message():
 
 Учебное расписание:
 • /weeksetup — настроить номер и тип текущей недели
-• /addlesson — добавить пару
+• /addlesson — добавить пару в недельное расписание
+• /oneoff — добавить разовую отработку на дату
 • /timetable — расписание занятий на неделю
 • «Пары сегодня» / «Пары завтра»
 
@@ -464,7 +476,7 @@ def bulk_schedule_step(chat_id, data, raw):
                     (chat_id, lesson["number"], lesson["type"], lesson["day"], lesson["subject"], lesson["start"], lesson["end"], "", ""))
                 saved += 1
         query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
-        send(chat_id, f"✅ Полное расписание заполнено! Добавлено пар: {saved}.\n\nТеперь /timetable покажет расписание на текущую неделю. Если нужно изменить отдельную пару, используй /addlesson.")
+        send(chat_id, f"✅ Полное расписание заполнено! Добавлено пар: {saved}.\n\nТеперь /timetable покажет расписание на текущую неделю. Если нужно изменить отдельную пару, напиши «добавить пару».")
         return True
     data["index"] = index
     query("UPDATE schedule_flow SET payload=? WHERE chat_id=?", (json.dumps(data, ensure_ascii=False), chat_id))
@@ -480,6 +492,78 @@ def start_lesson_flow(chat_id):
     query("INSERT INTO schedule_flow(chat_id,stage,payload) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload",
           (chat_id, "lesson_number", "{}"))
     send(chat_id, "Для каких номеров недель добавить пару? Напиши 1, 2, 3 или несколько через запятую (например 2,3). Можно написать «любая».")
+
+def start_oneoff_flow(chat_id):
+    query("INSERT INTO schedule_flow(chat_id,stage,payload) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload",
+          (chat_id, "oneoff_subject", "{}"))
+    send(chat_id, "📝 Добавление разовой отработки. Как называется предмет?")
+
+
+def oneoff_flow_step(chat_id, raw):
+    row = query("SELECT * FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True)
+    if not row or not row["stage"].startswith("oneoff_"):
+        return False
+    stage = row["stage"]
+    try:
+        data = json.loads(row["payload"] or "{}")
+    except Exception:
+        data = {}
+    value = raw.strip()
+    if value.lower() in ("отмена", "cancel", "/cancel"):
+        query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
+        send(chat_id, "Добавление отработки отменено.")
+        return True
+    if stage == "oneoff_subject":
+        if not value:
+            send(chat_id, "Напиши название предмета.")
+            return True
+        data["subject"] = value
+        query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("oneoff_date", json.dumps(data, ensure_ascii=False), chat_id))
+        send(chat_id, "На какую дату поставить отработку? Напиши ДД.ММ.ГГГГ или «сегодня» / «завтра».")
+        return True
+    if stage == "oneoff_date":
+        if value.lower() == "сегодня":
+            d = now().date()
+        elif value.lower() == "завтра":
+            d = now().date() + timedelta(days=1)
+        else:
+            try:
+                d = datetime.strptime(value, "%d.%m.%Y").date()
+            except ValueError:
+                send(chat_id, "Не понял дату. Напиши, например, 18.12.2026.")
+                return True
+        if d < now().date():
+            send(chat_id, "Дата уже прошла. Укажи сегодняшнюю или будущую дату.")
+            return True
+        data["date"] = d.isoformat()
+        query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("oneoff_time", json.dumps(data, ensure_ascii=False), chat_id))
+        send(chat_id, "Укажи время через точку, например 09.00-10.30 или 09.00.")
+        return True
+    if stage == "oneoff_time":
+        m = re.fullmatch(r"\s*([01]?\d|2[0-3])\.([0-5]\d)(?:\s*[-–]\s*([01]?\d|2[0-3])\.([0-5]\d))?\s*", value)
+        if not m:
+            send(chat_id, "Формат времени: 09.00-10.30 или 09.00.")
+            return True
+        data["start"] = f"{int(m.group(1)):02d}.{m.group(2)}"
+        data["end"] = f"{int(m.group(3)):02d}.{m.group(4)}" if m.group(3) else ""
+        query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("oneoff_room", json.dumps(data, ensure_ascii=False), chat_id))
+        send(chat_id, "Укажи аудиторию или напиши «нет».")
+        return True
+    if stage == "oneoff_room":
+        data["room"] = "" if value.lower() == "нет" else value
+        query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("oneoff_teacher", json.dumps(data, ensure_ascii=False), chat_id))
+        send(chat_id, "Укажи преподавателя или напиши «нет».")
+        return True
+    if stage == "oneoff_teacher":
+        data["teacher"] = "" if value.lower() == "нет" else value
+        query("INSERT INTO one_off_lessons(chat_id,lesson_date,subject,start_time,end_time,room,teacher) VALUES(?,?,?,?,?,?,?)",
+              (chat_id, data["date"], data["subject"], data["start"], data.get("end", ""), data.get("room", ""), data.get("teacher", "")))
+        query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
+        d = date.fromisoformat(data["date"])
+        send(chat_id, f"✅ Разовая отработка добавлена!\n{d.strftime('%d.%m.%Y')} · {data['start']} · {data['subject']}\nОна появится только в этот день и автоматически исчезнет из расписания после него.")
+        return True
+    return False
+
 
 def schedule_flow_step(chat_id, raw):
     row = query("SELECT * FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True)
@@ -607,20 +691,32 @@ def parse_weekday_only(text):
     return None
 
 def show_lessons(chat_id, d):
+    # Разовые отработки доступны даже до настройки недельного цикла.
+    query("DELETE FROM one_off_lessons WHERE chat_id=? AND lesson_date<?", (chat_id, now().date().isoformat()))
+    oneoffs = query("SELECT * FROM one_off_lessons WHERE chat_id=? AND lesson_date=? ORDER BY start_time", (chat_id, d.isoformat()), all_rows=True)
     info = get_week_info(chat_id, d)
-    if not info:
-        send(chat_id, "Учебное расписание ещё не настроено. Отправь /weeksetup, чтобы указать текущую неделю и тип.")
-        return
-    number, typ = info
-    rows = query("SELECT * FROM lessons WHERE chat_id=? AND (week_number=0 OR week_number=?) AND (week_type='any' OR week_type=?) AND weekday=? ORDER BY start_time",
-                 (chat_id, number, typ, d.weekday()), all_rows=True)
-    header = f"🎓 {WEEKDAY_NAMES[d.weekday()].capitalize()}, {d.strftime('%d.%m.%Y')}\nНеделя №{number} · {week_type_label(typ)}"
-    if not rows:
-        send(chat_id, header + "\n\nПар на этот день пока нет.")
+    rows = []
+    if info:
+        number, typ = info
+        rows = query("SELECT * FROM lessons WHERE chat_id=? AND (week_number=0 OR week_number=?) AND (week_type='any' OR week_type=?) AND weekday=? ORDER BY start_time",
+                     (chat_id, number, typ, d.weekday()), all_rows=True)
+        header = f"🎓 {WEEKDAY_NAMES[d.weekday()].capitalize()}, {d.strftime('%d.%m.%Y')}\nНеделя №{number} · {week_type_label(typ)}"
+    else:
+        header = f"🎓 {WEEKDAY_NAMES[d.weekday()].capitalize()}, {d.strftime('%d.%m.%Y')}"
+    if not rows and not oneoffs:
+        note = "\n\nНедельное расписание ещё не настроено. Отправь /weeksetup." if not info else "\n\nПар на этот день пока нет."
+        send(chat_id, header + note)
         return
     lines = []
     for i, r in enumerate(rows, 1):
         line = f"{i}. {r['start_time']}"
+        if r["end_time"]: line += f"–{r['end_time']}"
+        line += f" — {r['subject']}"
+        if r["room"]: line += f"\n   Аудитория: {r['room']}"
+        if r["teacher"]: line += f"\n   Преподаватель: {r['teacher']}"
+        lines.append(line)
+    for r in oneoffs:
+        line = f"📝 Разовая отработка · {r['start_time']}"
         if r["end_time"]: line += f"–{r['end_time']}"
         line += f" — {r['subject']}"
         if r["room"]: line += f"\n   Аудитория: {r['room']}"
@@ -640,21 +736,28 @@ def show_timetable_week(chat_id, start=None):
         number, typ = info
         rows = query("SELECT * FROM lessons WHERE chat_id=? AND (week_number=0 OR week_number=?) AND (week_type='any' OR week_type=?) AND weekday=? ORDER BY start_time",
                      (chat_id, number, typ, d.weekday()), all_rows=True)
+        oneoffs = query("SELECT * FROM one_off_lessons WHERE chat_id=? AND lesson_date=? ORDER BY start_time", (chat_id, d.isoformat()), all_rows=True)
         parts.append(f"{WEEKDAY_NAMES[i].capitalize()} — неделя №{number}, {week_type_label(typ)}")
-        if rows:
+        if rows or oneoffs:
             for r in rows:
                 tm = r['start_time'] + ("–" + r['end_time'] if r['end_time'] else "")
                 extra = (f" · {r['room']}" if r['room'] else "")
                 parts.append(f"  {tm} — {r['subject']}{extra}")
+            for r in oneoffs:
+                tm = r['start_time'] + ("–" + r['end_time'] if r['end_time'] else "")
+                extra = (f" · {r['room']}" if r['room'] else "")
+                parts.append(f"  📝 {tm} — {r['subject']}{extra} (разовая отработка)")
         else:
             parts.append("  Пар нет")
     send(chat_id, "🗓 Учебное расписание на неделю\n\n" + "\n".join(parts))
 
 def schedule_help(chat_id):
-    send(chat_id, "🎓 Учебное расписание\n\n/weeksetup — указать текущую неделю №1/2/3, тип (круглая/квадратная) и понедельник начала отсчёта.\n/filltimetable — быстро заполнить всё расписание по дням для недель №1, №2, №3, затем для круглых и квадратных недель.\n/addlesson — добавить одну пару пошагово. Для номера и типа недели можно выбрать «любая» независимо друг от друга.\n/timetable — расписание на текущую неделю.\n\nЧтобы посмотреть пары: «пары сегодня», «пары завтра» или «пары в следующий вторник».\n\nЦиклы независимы: номер 1→2→3→1, тип круглая↔квадратная. Команда /cancel отменяет текущий ввод.")
+    send(chat_id, "🎓 Учебное расписание\n\n/weeksetup — указать текущую неделю №1/2/3, тип (круглая/квадратная) и понедельник начала отсчёта.\n/filltimetable — быстро заполнить всё расписание по дням для недель №1, №2, №3, затем для круглых и квадратных недель.\n/addlesson или «добавить пару» — добавить повторяющуюся пару; она появится в выбранные недели.\n/oneoff или «добавить отработку» — добавить разовую пару на конкретную дату; после этого дня она исчезнет.\n/timetable — расписание на текущую неделю.\n\nЧтобы посмотреть пары: «пары сегодня», «пары завтра» или «пары в следующий вторник».\n\nЦиклы независимы: номер 1→2→3→1, тип круглая↔квадратная. Команда /cancel отменяет текущий ввод.")
 
 
 def handle_text(chat_id, text):
+    # Удаляем завершившиеся разовые отработки при каждом обращении к боту.
+    query("DELETE FROM one_off_lessons WHERE chat_id=? AND lesson_date<?", (chat_id, now().date().isoformat()))
     raw = text.strip()
     low = raw.lower()
 
@@ -663,13 +766,19 @@ def handle_text(chat_id, text):
         start_schedule_setup(chat_id); return
     if low in ("/filltimetable", "/bulk_schedule", "заполнить расписание"):
         start_bulk_schedule(chat_id); return
-    if low == "/addlesson":
+    # Быстрый запуск добавления пары из любого места диалога.
+    # Повторная команда перезапускает только текущий ввод пары, не меняя расписание.
+    if low in ("/addlesson", "добавить пару", "добавь пару", "новая пара", "➕ добавить пару"):
         start_lesson_flow(chat_id); return
+    if low in ("/oneoff", "добавить отработку", "добавь отработку", "📝 добавить отработку"):
+        start_oneoff_flow(chat_id); return
     if low == "/timetable" or raw == "🎓 Учебное расписание":
         show_timetable_week(chat_id); return
     if low in ("/schedule", "расписание занятий", "учебное расписание"):
         schedule_help(chat_id); return
     flow_row = query("SELECT * FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True)
+    if flow_row and flow_row["stage"].startswith("oneoff_"):
+        if oneoff_flow_step(chat_id, raw): return
     if flow_row and flow_row["stage"] == "bulk_schedule":
         if raw.lower() in ("/cancel", "отмена", "cancel"):
             query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
@@ -691,7 +800,7 @@ def handle_text(chat_id, text):
     new_command = (
         raw in ("📅 Сегодня", "сегодня", "🌅 Завтра", "завтра", "🗓 Неделя", "неделя",
                 "📆 Месяц", "месяц", "📋 Все задачи", "все задачи", "мои задачи",
-                "➕ Добавить задачу", "добавить задачу", "добавь задачу",
+                "➕ Добавить задачу", "добавить задачу", "добавь задачу", "➕ Добавить пару", "📝 Добавить отработку", "добавить пару", "добавить отработку",
                 "🗑 Удалить задачу", "удалить задачу", "❓ Помощь", "помощь")
         or low.startswith(("/", "удали ", "удалить ", "убери ", "убрать ", "добавь ", "добавить ", "создай ", "запланируй "))
         or bool(re.search(r"\b(какое число|какого числа|какая дата|число будет)\b", low))
