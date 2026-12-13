@@ -409,7 +409,7 @@ def start_schedule_setup(chat_id):
 def start_lesson_flow(chat_id):
     query("INSERT INTO schedule_flow(chat_id,stage,payload) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET stage=excluded.stage,payload=excluded.payload",
           (chat_id, "lesson_number", "{}"))
-    send(chat_id, "Для какой недели добавить пару? Напиши 1, 2 или 3.")
+    send(chat_id, "Для какого номера недели добавить пару? Напиши 1, 2, 3 или «любая» (если номер не важен).")
 
 def schedule_flow_step(chat_id, raw):
     row = query("SELECT * FROM schedule_flow WHERE chat_id=?", (chat_id,), one=True)
@@ -459,17 +459,23 @@ def schedule_flow_step(chat_id, raw):
         send(chat_id, f"✅ Готово! На неделе с {d.strftime('%d.%m.%Y')} установлено: неделя №{data['number']}, {week_type_label(data['type'])}. Дальше номер 1→2→3→1 и тип круглая↔квадратная будут рассчитываться независимо автоматически.")
         return True
     if stage == "lesson_number":
-        if value not in ("1", "2", "3"):
-            send(chat_id, "Укажи номер 1, 2 или 3.")
+        if value.lower() in ("любая", "любой", "все", "все недели", "неважно"):
+            data["number"] = 0
+        elif value in ("1", "2", "3"):
+            data["number"] = int(value)
+        else:
+            send(chat_id, "Укажи 1, 2, 3 или «любая».")
             return True
-        data["number"] = int(value)
         query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("lesson_type", json.dumps(data), chat_id))
-        send(chat_id, "Для какой недели по типу? Напиши «круглая» или «квадратная».")
+        send(chat_id, "Какой тип недели? Напиши «круглая», «квадратная» или «любая» (если тип не важен).")
         return True
     if stage == "lesson_type":
-        t = WEEK_TYPES.get(value.lower())
+        if value.lower() in ("любая", "любой", "все", "все недели", "неважно"):
+            t = "any"
+        else:
+            t = WEEK_TYPES.get(value.lower())
         if not t:
-            send(chat_id, "Напиши «круглая» или «квадратная».")
+            send(chat_id, "Напиши «круглая», «квадратная» или «любая».")
             return True
         data["type"] = t
         query("UPDATE schedule_flow SET stage=?,payload=? WHERE chat_id=?", ("lesson_day", json.dumps(data), chat_id))
@@ -512,7 +518,9 @@ def schedule_flow_step(chat_id, raw):
         query("INSERT INTO lessons(chat_id,week_number,week_type,weekday,subject,start_time,end_time,room,teacher) VALUES(?,?,?,?,?,?,?,?,?)",
               (chat_id, data["number"], data["type"], data["day"], data["subject"], data["start"], data.get("end", ""), data.get("room", ""), data.get("teacher", "")))
         query("DELETE FROM schedule_flow WHERE chat_id=?", (chat_id,))
-        send(chat_id, f"✅ Добавил пару: неделя №{data['number']} ({week_type_label(data['type'])}), {WEEKDAY_NAMES[data['day']]}, {data['start']} — {data['subject']}.")
+        number_label = f"неделя №{data['number']}" if data['number'] else "любой номер недели"
+        type_label = week_type_label(data['type']) if data['type'] != "any" else "любой тип недели"
+        send(chat_id, f"✅ Добавил пару: {number_label}, {type_label}, {WEEKDAY_NAMES[data['day']]}, {data['start']} — {data['subject']}.")
         return True
     return False
 
@@ -529,7 +537,7 @@ def show_lessons(chat_id, d):
         send(chat_id, "Учебное расписание ещё не настроено. Отправь /weeksetup, чтобы указать текущую неделю и тип.")
         return
     number, typ = info
-    rows = query("SELECT * FROM lessons WHERE chat_id=? AND week_number=? AND week_type=? AND weekday=? ORDER BY start_time",
+    rows = query("SELECT * FROM lessons WHERE chat_id=? AND (week_number=0 OR week_number=?) AND (week_type='any' OR week_type=?) AND weekday=? ORDER BY start_time",
                  (chat_id, number, typ, d.weekday()), all_rows=True)
     header = f"🎓 {WEEKDAY_NAMES[d.weekday()].capitalize()}, {d.strftime('%d.%m.%Y')}\nНеделя №{number} · {week_type_label(typ)}"
     if not rows:
@@ -555,7 +563,7 @@ def show_timetable_week(chat_id, start=None):
             send(chat_id, "Сначала настрой цикл недель: /weeksetup")
             return
         number, typ = info
-        rows = query("SELECT * FROM lessons WHERE chat_id=? AND week_number=? AND week_type=? AND weekday=? ORDER BY start_time",
+        rows = query("SELECT * FROM lessons WHERE chat_id=? AND (week_number=0 OR week_number=?) AND (week_type='any' OR week_type=?) AND weekday=? ORDER BY start_time",
                      (chat_id, number, typ, d.weekday()), all_rows=True)
         parts.append(f"{WEEKDAY_NAMES[i].capitalize()} — неделя №{number}, {week_type_label(typ)}")
         if rows:
@@ -568,7 +576,7 @@ def show_timetable_week(chat_id, start=None):
     send(chat_id, "🗓 Учебное расписание на неделю\n\n" + "\n".join(parts))
 
 def schedule_help(chat_id):
-    send(chat_id, "🎓 Учебное расписание\n\n/weeksetup — указать текущую неделю №1/2/3, тип (круглая/квадратная) и понедельник начала отсчёта.\n/addlesson — добавить пару пошагово.\n/timetable — расписание на текущую неделю.\n\nЧтобы посмотреть пары: «пары сегодня», «пары завтра» или «пары в следующий вторник».\n\nЦиклы независимы: номер 1→2→3→1, тип круглая↔квадратная. Команда /cancel отменяет текущий ввод.")
+    send(chat_id, "🎓 Учебное расписание\n\n/weeksetup — указать текущую неделю №1/2/3, тип (круглая/квадратная) и понедельник начала отсчёта.\n/addlesson — добавить пару пошагово. Для номера и типа недели можно выбрать «любая» независимо друг от друга (например, неделя №1 любого типа или анатомия на все круглые недели).\n/timetable — расписание на текущую неделю.\n\nЧтобы посмотреть пары: «пары сегодня», «пары завтра» или «пары в следующий вторник».\n\nЦиклы независимы: номер 1→2→3→1, тип круглая↔квадратная. Команда /cancel отменяет текущий ввод.")
 
 
 def handle_text(chat_id, text):
