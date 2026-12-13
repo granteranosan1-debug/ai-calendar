@@ -121,45 +121,54 @@ def clear_state(chat_id):
 
 
 def parse_day(text):
-    """Понимает даты, все дни недели и формулировки «на следующей неделе»."""
+    """Понимает даты, относительные дни и все формы русских дней недели."""
     t = text.lower().replace("ё", "е")
     today = now().date()
-    if "послезавтра" in t:
-        return today + timedelta(days=2)
-    if "завтра" in t:
-        return today + timedelta(days=1)
-    if "сегодня" in t:
-        return today
+    if re.search(r"\bпослезавтра\b", t): return today + timedelta(days=2)
+    if re.search(r"\bзавтра\b", t): return today + timedelta(days=1)
+    if re.search(r"\bсегодня\b", t): return today
 
     m = re.search(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?\b", t)
     if m:
-        dd, mm, yy = int(m.group(1)), int(m.group(2)), int(m.group(3) or today.year)
+        dd, mm = int(m.group(1)), int(m.group(2))
         try:
-            candidate = date(yy, mm, dd)
-            if not m.group(3) and candidate < today:
-                candidate = date(yy + 1, mm, dd)
-            return candidate
+            if m.group(3): return date(int(m.group(3)), mm, dd)
+            candidate = date(today.year, mm, dd)
+            return date(today.year + 1, mm, dd) if candidate < today else candidate
         except ValueError:
             return None
     m = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", t)
     if m:
-        try:
-            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        except ValueError:
-            return None
+        try: return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError: return None
 
     weekdays = [
-        (r"понедельник", 0), (r"вторник", 1), (r"сред(?:а|у|е|ы)?", 2),
-        (r"четверг", 3), (r"пятниц(?:а|у|е|ы)?", 4),
-        (r"суббот(?:а|у|е|ы)?", 5), (r"воскресенье", 6),
+        (r"понедельник(?:а|у|е)?", 0), (r"вторник(?:а|у|е)?", 1),
+        (r"сред(?:а|у|ы|е)", 2), (r"четверг(?:а|у|е)?", 3),
+        (r"пятниц(?:а|у|ы|е)", 4), (r"суббот(?:а|у|ы|е)", 5),
+        (r"воскресень(?:е|я|ю)", 6),
     ]
     for pattern, target in weekdays:
         if re.search(r"\b" + pattern + r"\b", t):
             delta = (target - today.weekday()) % 7
-            if "следующ" in t or "следующую" in t or "следующий" in t or "на следующей неделе" in t:
-                delta = (delta or 7) + (0 if "следующ" in t and "недел" not in t else 7)
+            if "следующ" in t:
+                if "недел" in t:
+                    days_to_monday = (7 - today.weekday()) % 7 or 7
+                    next_monday = today + timedelta(days=days_to_monday)
+                    delta = (next_monday - today).days + target
+                else:
+                    delta = delta or 7
+            else:
+                delta = delta or 7
             return today + timedelta(days=delta)
     return None
+
+
+def weekday_date_question(text):
+    t = text.lower().replace("ё", "е")
+    if not re.search(r"(какое число|какого числа|какая дата|число будет|дата будет)", t):
+        return None
+    return parse_day(t)
 
 
 def parse_time(text):
@@ -327,28 +336,36 @@ def handle_text(chat_id, text):
         state = None
     if state and state["state"]:
         if state["state"] == "need_title":
-            start_add(chat_id, raw)
-            return
-        if state["state"] == "need_delete":
+            if not raw.startswith("/") and raw not in ("📅 Сегодня", "🌅 Завтра", "🗓 Неделя", "📆 Месяц", "📋 Все задачи", "🗑 Удалить задачу", "❓ Помощь"):
+                start_add(chat_id, raw)
+                return
             clear_state(chat_id)
-            ask_delete(chat_id, raw)
-            return
-        if state["state"] in ("need_date_time", "need_time"):
-            day = parse_day(raw) or (date.fromisoformat(state["draft_date"]) if state["draft_date"] else None)
+        elif state["state"] == "need_delete":
+            clear_state(chat_id)
+            if not raw.startswith("/") and raw not in ("📅 Сегодня", "🌅 Завтра", "🗓 Неделя", "📆 Месяц", "📋 Все задачи", "❓ Помощь"):
+                ask_delete(chat_id, raw)
+                return
+        elif state["state"] in ("need_date_time", "need_time"):
+            day = parse_day(raw)
             tm = parse_time(raw)
-            if not day:
-                send(chat_id, "Не понял дату. Напиши, например: сегодня, завтра или 20.12.")
+            if not day and tm and state["draft_date"]:
+                day = date.fromisoformat(state["draft_date"])
+            # Произвольный текст не считается ответом на старый вопрос.
+            if day or tm:
+                if not tm:
+                    set_state(chat_id, "need_time", state["draft_title"], day.isoformat())
+                    send(chat_id, f"Для «{state['draft_title']}» на {day.strftime('%d.%m.%Y')}. Во сколько? Например, 09.30.")
+                    return
+                if not day:
+                    send(chat_id, "Укажи день и время, например: завтра в 09.30.")
+                    return
+                due = datetime.combine(day, dtime(tm[0], tm[1]), TZ)
+                ident = add_task(chat_id, state["draft_title"], due)
+                title = state["draft_title"]
+                clear_state(chat_id)
+                send(chat_id, f"✅ Добавил задачу #{ident}\\n{title}\\n{due.strftime('%d.%m.%Y в %H:%M')}")
                 return
-            if not tm:
-                set_state(chat_id, "need_time", state["draft_title"], day.isoformat())
-                send(chat_id, "А во сколько? Например: 09.30.")
-                return
-            due = datetime.combine(day, dtime(tm[0], tm[1]), TZ)
-            ident = add_task(chat_id, state["draft_title"], due)
-            title = state["draft_title"]
             clear_state(chat_id)
-            send(chat_id, f"✅ Добавил задачу #{ident}\n{title}\n{due.strftime('%d.%m.%Y в %H:%M')}")
-            return
 
     if raw in ("📅 Сегодня", "сегодня"):
         d = now().date()
@@ -365,6 +382,11 @@ def handle_text(chat_id, text):
     if raw in ("📆 Месяц", "месяц", "расписание на месяц"):
         d = now().date()
         show_period(chat_id, datetime.combine(d, dtime.min, TZ), datetime.combine(d + timedelta(days=31), dtime.min, TZ), "📆 Ближайшие 31 день")
+        return
+    asked_date = weekday_date_question(raw)
+    if asked_date:
+        names = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
+        send(chat_id, f"📅 Ближайшая дата: {names[asked_date.weekday()]}, {asked_date.strftime('%d.%m.%Y')}.")
         return
     if raw in ("📋 Все задачи", "все задачи", "мои задачи"):
         show_all(chat_id)
